@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""Offline test suite for the Claude Code config patcher."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+INSTALL_PATH = ROOT / "install"
+
+
+def load_install_module():
+    loader = importlib.machinery.SourceFileLoader("install_mod", str(INSTALL_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+MOD = load_install_module()
+
+
+def run_cli(*args: str, env: dict | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    run_env = os.environ.copy()
+    run_env.pop("CLAUDE_CONFIG_DIR", None)
+    run_env.pop("WORK_CLAUDE_MANAGED_DIR", None)
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        [sys.executable, str(INSTALL_PATH), *args],
+        capture_output=True,
+        text=True,
+        env=run_env,
+        cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+class ContentSanityTests(unittest.TestCase):
+    def test_prompt_frontmatter_and_notices(self) -> None:
+        style = (ROOT / "output-styles" / "adhd.md").read_text(encoding="utf-8")
+        self.assertIn("\nname: adhd\n", style)
+        self.assertIn("\nkeep-coding-instructions: true\n", style)
+
+        rule = (ROOT / "rules" / "ponytail-ultra.md").read_text(encoding="utf-8")
+        self.assertNotIn("paths:", rule)
+        self.assertIn("including deleting code or doing nothing", rule)
+        self.assertIn("If nobody can answer", rule)
+        self.assertIn("ponytail full", rule)
+        self.assertIn("ponytail lite", rule)
+
+        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("DietrichGebert", notices)
+        self.assertIn("Ayoub Ghriss", notices)
+
+
+class JsonSpliceTests(unittest.TestCase):
+    def test_add_preserves_exact_bytes_unicode_large_int_and_key_order(self) -> None:
+        orig = (
+            "{\n"
+            '    "2": 9007199254740993,\n'
+            '    "10": "café",\n'
+            '    "1": true\n'
+            "}\n"
+        )
+        patched = MOD.patch_json_set_key(orig, "outputStyle", "adhd", "settings.json")
+        expected = (
+            "{\n"
+            '    "2": 9007199254740993,\n'
+            '    "10": "café",\n'
+            '    "1": true,\n'
+            '    "outputStyle": "adhd"\n'
+            "}\n"
+        )
+        self.assertEqual(patched, expected)
+
+        reverted = MOD.patch_json_delete_key(patched, "outputStyle", "settings.json")
+        self.assertEqual(reverted, orig)
+
+    def test_update_existing_key_preserves_all_other_bytes(self) -> None:
+        orig = '{\n  "theme": "café",\n  "outputStyle": "Explanatory",\n  "n": 9007199254740993\n}\n'
+        patched = MOD.patch_json_set_key(orig, "outputStyle", "adhd", "settings.json")
+        self.assertEqual(
+            patched,
+            '{\n  "theme": "café",\n  "outputStyle": "adhd",\n  "n": 9007199254740993\n}\n',
+        )
+
+    def test_delete_first_middle_last_and_single_line(self) -> None:
+        first = '{\n  "outputStyle": "adhd",\n  "a": 1\n}\n'
+        self.assertEqual(MOD.patch_json_delete_key(first, "outputStyle", "s"), '{\n  "a": 1\n}\n')
+
+        middle = '{\n  "a": 1,\n  "outputStyle": "adhd",\n  "b": 2\n}\n'
+        self.assertEqual(MOD.patch_json_delete_key(middle, "outputStyle", "s"), '{\n  "a": 1,\n  "b": 2\n}\n')
+
+        only = '{\n  "outputStyle": "adhd"\n}\n'
+        self.assertEqual(MOD.patch_json_delete_key(only, "outputStyle", "s"), "{}\n")
+
+        single_first = '{"outputStyle": "adhd", "a": 1}'
+        self.assertEqual(MOD.patch_json_delete_key(single_first, "outputStyle", "s"), '{"a": 1}')
+
+        single_last = '{"a": 1, "outputStyle": "adhd"}'
+        self.assertEqual(MOD.patch_json_delete_key(single_last, "outputStyle", "s"), '{"a": 1}')
+
+    def test_duplicate_keys_rejected(self) -> None:
+        dup = '{\n  "outputStyle": "a",\n  "outputStyle": "b"\n}\n'
+        with self.assertRaises(MOD.PatchError):
+            MOD.patch_json_set_key(dup, "outputStyle", "adhd", "settings.json")
+        with self.assertRaises(MOD.PatchError):
+            MOD.patch_json_delete_key(dup, "outputStyle", "settings.json")
+
+
+class PatcherEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        # Restore any chmod'd dirs/files so cleanup succeeds.
+        for root, dirs, files in os.walk(self.base):
+            for name in dirs:
+                p = Path(root) / name
+                if not p.is_symlink():
+                    os.chmod(p, 0o755)
+            for name in files:
+                p = Path(root) / name
+                if not p.is_symlink():
+                    os.chmod(p, 0o644)
+        self.tmp.cleanup()
+
+    def test_fresh_install_requires_yes_without_tty_and_dry_run_is_safe(self) -> None:
+        d = self.base / "fresh"
+        r_no_yes = run_cli("--claude-dir", str(d))
+        self.assertNotEqual(r_no_yes.returncode, 0)
+        self.assertIn("--yes", r_no_yes.stderr)
+        self.assertFalse(d.exists())
+
+        r_dry = run_cli("--dry-run", "--claude-dir", str(d))
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn("outputStyle", r_dry.stdout)
+        self.assertFalse(d.exists())
+
+        r_ok = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue((d / "output-styles" / "adhd.md").is_file())
+        self.assertTrue((d / "rules" / "ponytail-ultra.md").is_file())
+        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "adhd")
+        self.assertIn("Restart Claude Code", r_ok.stdout)
+
+        # Idempotent second install is a no-op
+        r_again = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_again.returncode, 0, r_again.stderr)
+        self.assertIn("Already up to date.", r_again.stdout)
+
+        # Status succeeds and does NOT falsely claim "(active)"
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertIn("set in user settings; confirm with /status", r_st.stdout)
+        self.assertNotIn("(active)", r_st.stdout)
+
+        # Uninstall cleans up everything cleanly
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertFalse((d / "output-styles" / "adhd.md").exists())
+        self.assertFalse((d / "rules" / "ponytail-ultra.md").exists())
+        self.assertFalse((d / ".work-claude-defaults-state.json").exists())
+        self.assertEqual(json.loads((d / "settings.json").read_text()), {})
+
+    def test_symlinked_settings_and_0600_permissions_preserved(self) -> None:
+        d = self.base / "sym"
+        d.mkdir()
+        dotfiles = self.base / "dotfiles-settings.json"
+        orig = '{\n    "theme": "café",\n    "outputStyle": "Explanatory"\n}\n'
+        dotfiles.write_text(orig, encoding="utf-8")
+        os.chmod(dotfiles, 0o600)
+        os.symlink(dotfiles, d / "settings.json")
+
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((d / "settings.json").is_symlink())
+        self.assertEqual(stat.S_IMODE(os.lstat(dotfiles).st_mode), 0o600)
+        self.assertEqual(
+            dotfiles.read_text(encoding="utf-8"),
+            '{\n    "theme": "café",\n    "outputStyle": "adhd"\n}\n',
+        )
+
+        # Reinstall does not clobber saved previousOutputStyle
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertTrue((d / "settings.json").is_symlink())
+        self.assertEqual(stat.S_IMODE(os.lstat(dotfiles).st_mode), 0o600)
+        self.assertEqual(dotfiles.read_text(encoding="utf-8"), orig)
+
+    def test_uninstall_without_state_never_deletes_unmanaged_files(self) -> None:
+        d = self.base / "unmanaged"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        (d / "output-styles" / "adhd.md").write_text("user style\n", encoding="utf-8")
+        (d / "rules" / "ponytail-ultra.md").write_text("user rule\n", encoding="utf-8")
+        (d / "settings.json").write_text('{\n  "outputStyle": "adhd"\n}\n', encoding="utf-8")
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_un.returncode, 0)
+        self.assertEqual((d / "output-styles" / "adhd.md").read_text(), "user style\n")
+        self.assertEqual((d / "rules" / "ponytail-ultra.md").read_text(), "user rule\n")
+        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "adhd")
+
+    def test_local_edits_protected_on_reinstall_and_uninstall_unless_force(self) -> None:
+        d = self.base / "edits"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        rule_path = d / "rules" / "ponytail-ultra.md"
+        rule_path.write_text("# My local tweak\n", encoding="utf-8")
+
+        # Reinstall without --force refuses and shows diff
+        r_re = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_re.returncode, 0)
+        self.assertIn("CONFLICT", r_re.stdout)
+        self.assertIn("-# My local tweak", r_re.stdout)
+        self.assertEqual(rule_path.read_text(), "# My local tweak\n")
+
+        # Uninstall without --force keeps the locally edited rule, reverts style & settings, keeps state
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_un.returncode, 0)
+        self.assertTrue(rule_path.is_file())
+        self.assertEqual(rule_path.read_text(), "# My local tweak\n")
+        self.assertFalse((d / "output-styles" / "adhd.md").exists())
+        self.assertTrue((d / ".work-claude-defaults-state.json").is_file())
+
+        # Uninstall with --force backs up local edit and removes it + state
+        r_un_f = run_cli("uninstall", "--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_un_f.returncode, 0, r_un_f.stderr)
+        self.assertFalse(rule_path.exists())
+        self.assertFalse((d / ".work-claude-defaults-state.json").exists())
+        self.assertTrue(any((d / "backups").glob("ponytail-ultra.md.*.bak")))
+
+    def test_force_install_backs_up_unmanaged_and_uninstall_restores_original(self) -> None:
+        d = self.base / "force-restore"
+        (d / "rules").mkdir(parents=True)
+        rule_path = d / "rules" / "ponytail-ultra.md"
+        rule_path.write_text("original rule\n", encoding="utf-8")
+
+        # Without --force stops
+        self.assertNotEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(rule_path.read_text(), "original rule\n")
+
+        # With --force backs up and installs
+        r = run_cli("--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(rule_path.read_bytes(), (ROOT / "rules" / "ponytail-ultra.md").read_bytes())
+
+        # Uninstall restores original
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertEqual(rule_path.read_text(), "original rule\n")
+
+    def test_unwritable_rules_dir_does_not_activate_settings(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod read-only ineffective as root")
+        d = self.base / "ro-rules"
+        (d / "rules").mkdir(parents=True)
+        (d / "settings.json").write_text('{"theme": "auto"}\n', encoding="utf-8")
+        os.chmod(d / "rules", 0o555)
+
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((d / "settings.json").read_text(), '{"theme": "auto"}\n')
+        self.assertFalse((d / "output-styles" / "adhd.md").exists())
+
+    def test_readonly_nix_style_settings_fails_cleanly_with_manual_hint(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod read-only ineffective as root")
+        d = self.base / "nix"
+        d.mkdir()
+        store = self.base / "nix-store-settings.json"
+        store.write_text('{"theme": "dark"}\n', encoding="utf-8")
+        os.chmod(store, 0o444)
+        os.symlink(store, d / "settings.json")
+
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("read-only", r.stderr)
+        self.assertIn('"outputStyle": "adhd"', r.stderr)
+        self.assertFalse((d / "rules" / "ponytail-ultra.md").exists())
+
+    def test_malformed_settings_on_uninstall_leaves_files_intact(self) -> None:
+        d = self.base / "bad-json-uninstall"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        (d / "settings.json").write_text("{broken", encoding="utf-8")
+
+        r = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((d / "output-styles" / "adhd.md").is_file())
+        self.assertTrue((d / "rules" / "ponytail-ultra.md").is_file())
+
+    def test_corrupt_state_file_gives_clean_error_no_traceback(self) -> None:
+        d = self.base / "corrupt-state"
+        d.mkdir()
+        (d / ".work-claude-defaults-state.json").write_text("{corrupt", encoding="utf-8")
+
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Corrupt state file", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_directory_at_destination_fails_cleanly(self) -> None:
+        d = self.base / "dir-dest"
+        (d / "rules" / "ponytail-ultra.md").mkdir(parents=True)
+
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("directory", r.stderr.lower())
+        self.assertFalse((d / "rules" / "ponytail-ultra.md" / "ponytail-ultra.md").exists())
+
+    def test_empty_claude_dir_rejected(self) -> None:
+        r1 = run_cli("--yes", "--claude-dir", "")
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertIn("empty", r1.stderr.lower())
+
+        r2 = run_cli("--yes", env={"CLAUDE_CONFIG_DIR": ""})
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("empty", r2.stderr.lower())
+
+    def test_v1_state_migration(self) -> None:
+        d = self.base / "v1"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        (d / "output-styles" / "adhd.md").write_bytes((ROOT / "output-styles" / "adhd.md").read_bytes())
+        (d / "rules" / "ponytail-ultra.md").write_bytes((ROOT / "rules" / "ponytail-ultra.md").read_bytes())
+        (d / "settings.json").write_text('{\n  "outputStyle": "adhd"\n}\n', encoding="utf-8")
+        (d / ".work-claude-defaults-state.json").write_text(
+            json.dumps(
+                {
+                    "hadOutputStyle": True,
+                    "previousOutputStyle": "Concise",
+                    "installedStyleName": "adhd",
+                    "backups": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Install adopts matching files and upgrades state to v2
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = json.loads((d / ".work-claude-defaults-state.json").read_text())
+        self.assertEqual(st["version"], 2)
+        self.assertEqual(st["previousOutputStyle"], "Concise")
+        self.assertIsNotNone(st["files"]["style"]["sha256"])
+
+        # Uninstall restores Concise
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "Concise")
+
+    def test_concurrent_settings_modification_detected(self) -> None:
+        d = self.base / "race"
+        d.mkdir()
+        s = d / "settings.json"
+        s.write_text('{"theme": "auto"}\n', encoding="utf-8")
+        plan = MOD.build_install_plan(d, force=False)
+        # Simulate Claude Code modifying settings.json after planning
+        s.write_text('{"theme": "dark"}\n', encoding="utf-8")
+        with self.assertRaises(MOD.PatchError) as ctx:
+            MOD.apply_install(plan)
+        self.assertIn("changed on disk", str(ctx.exception))
+        # Ensure we didn't clobber Claude Code's edit
+        self.assertEqual(s.read_text(), '{"theme": "dark"}\n')
+
+    def test_status_detects_project_worktree_managed_and_plugin_conflicts(self) -> None:
+        d = self.base / "status-env"
+        d.mkdir()
+        (d / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"ponytail@ponytail": True}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        # Create a git repo + worktree with local override in main checkout
+        repo = self.base / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        (repo / "README").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "settings.local.json").write_text(
+            '{"outputStyle": "Default"}\n', encoding="utf-8"
+        )
+
+        wt = self.base / "repo-wt"
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "feat", str(wt)], cwd=repo, check=True)
+
+        managed = self.base / "managed"
+        (managed / "managed-settings.d").mkdir(parents=True)
+        (managed / "managed-settings.d" / "10-org.json").write_text(
+            '{"outputStyle": "Explanatory"}\n', encoding="utf-8"
+        )
+
+        r = run_cli("status", "--claude-dir", str(d), env={"WORK_CLAUDE_MANAGED_DIR": str(managed)}, cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Duplicate plugin enabled in user settings: ponytail@ponytail", r.stdout)
+        self.assertIn("main worktree local settings", r.stdout)
+        self.assertIn("Overridden by managed settings", r.stdout)
+
+    def test_force_reinstall_after_local_edit_does_not_restore_edited_rule_on_uninstall(self) -> None:
+        # Bug 1: --force backs up local edit for safety, but must NOT mark it as user's original.
+        d = self.base / "bug1"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        rule_path = d / "rules" / "ponytail-ultra.md"
+        rule_path.write_text("# Edited ponytail rule\n", encoding="utf-8")
+
+        r_force = run_cli("--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_force.returncode, 0, r_force.stderr)
+        self.assertTrue(any((d / "backups").glob("ponytail-ultra.md.*.bak")))
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertFalse(rule_path.exists())
+
+    def test_v1_upgrade_with_changed_files_does_not_restore_old_v1_file_on_uninstall(self) -> None:
+        # Bug 1 (v1 variant): v1 state has no hashes; --force updates old v1 file without registering it as original.
+        d = self.base / "bug1-v1"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        (d / "output-styles" / "adhd.md").write_text("# old v1 style\n", encoding="utf-8")
+        (d / "rules" / "ponytail-ultra.md").write_text("# old v1 rule\n", encoding="utf-8")
+        (d / "settings.json").write_text('{\n  "outputStyle": "adhd"\n}\n', encoding="utf-8")
+        (d / ".work-claude-defaults-state.json").write_text(
+            json.dumps({"hadOutputStyle": False, "previousOutputStyle": None, "installedStyleName": "adhd", "backups": {}}),
+            encoding="utf-8",
+        )
+
+        self.assertEqual(run_cli("--yes", "--force", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertFalse((d / "output-styles" / "adhd.md").exists())
+        self.assertFalse((d / "rules" / "ponytail-ultra.md").exists())
+        self.assertEqual(json.loads((d / "settings.json").read_text()), {})
+
+    def test_manual_install_adopt_then_uninstall_removes_output_style(self) -> None:
+        # Bug 2: manual install -> ./install -> ./install uninstall must not leave outputStyle: "adhd" dangling.
+        d = self.base / "bug2"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        (d / "output-styles" / "adhd.md").write_bytes((ROOT / "output-styles" / "adhd.md").read_bytes())
+        (d / "rules" / "ponytail-ultra.md").write_bytes((ROOT / "rules" / "ponytail-ultra.md").read_bytes())
+        (d / "settings.json").write_text('{\n  "outputStyle": "adhd"\n}\n', encoding="utf-8")
+
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertFalse((d / "output-styles" / "adhd.md").exists())
+        self.assertNotIn("outputStyle", json.loads((d / "settings.json").read_text()))
+
+    def test_reinstall_captures_style_user_switched_to_later(self) -> None:
+        # Bug 3: install -> user switches to Concise -> reinstall -> uninstall must restore Concise.
+        d = self.base / "bug3"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        (d / "settings.json").write_text('{\n  "outputStyle": "Concise"\n}\n', encoding="utf-8")
+
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "adhd")
+
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "Concise")
+
+    def test_failed_upgrade_recovers_via_previous_sha256_without_force(self) -> None:
+        # Bug 4: if state recorded new hash before disk write failed, old file matching previousSha256 is still owned.
+        d = self.base / "bug4"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        old_bytes = b"# older ponytail version\n"
+        rule_path = d / "rules" / "ponytail-ultra.md"
+        rule_path.write_bytes(old_bytes)
+        state_path = d / ".work-claude-defaults-state.json"
+        st = json.loads(state_path.read_text())
+        st["files"]["rule"]["previousSha256"] = MOD.sha256_bytes(old_bytes)
+        state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+        # Reinstall without --force succeeds (updates cleanly, no conflict)
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(rule_path.read_bytes(), (ROOT / "rules" / "ponytail-ultra.md").read_bytes())
+
+    def test_status_checks_cwd_subfolder_settings_and_skips_user_settings_from_home(self) -> None:
+        # Bug 5: shared .claude/settings.json read from cwd; running from claude_dir's parent must not self-flag.
+        fake_home = self.base / "home"
+        d = fake_home / ".claude"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        # Running status from fake_home (where ~/.claude/settings.json lives) must NOT report a project override.
+        r_home = run_cli("status", "--claude-dir", str(d), cwd=fake_home)
+        self.assertEqual(r_home.returncode, 0, r_home.stdout + r_home.stderr)
+        self.assertNotIn("Overridden by", r_home.stdout)
+
+        # Repo subfolder with .claude/settings.json override IS detected, while unrelated repo root settings.json is not.
+        repo = self.base / "subrepo"
+        sub = repo / "packages" / "app"
+        (repo / ".claude").mkdir(parents=True)
+        (sub / ".claude").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        (repo / ".claude" / "settings.json").write_text('{"outputStyle": "RootIgnored"}\n', encoding="utf-8")
+        (sub / ".claude" / "settings.json").write_text('{"outputStyle": "SubOverride"}\n', encoding="utf-8")
+
+        r_sub = run_cli("status", "--claude-dir", str(d), cwd=sub)
+        self.assertEqual(r_sub.returncode, 0, r_sub.stdout + r_sub.stderr)
+        self.assertIn("SubOverride", r_sub.stdout)
+        self.assertNotIn("RootIgnored", r_sub.stdout)
+
+    def test_clean_errors_no_traceback_for_unreadable_non_utf8_backup_file_and_dir_symlink(self) -> None:
+        # Bug 6: expected OS/encoding/layout errors never emit raw tracebacks.
+        d = self.base / "bug6"
+        d.mkdir()
+
+        # Non-UTF-8 settings.json in status
+        (d / "settings.json").write_bytes(b"\xff\xfe\x00\x00")
+        r_utf = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertNotEqual(r_utf.returncode, 0)
+        self.assertNotIn("Traceback", r_utf.stderr + r_utf.stdout)
+
+        # backups existing as a regular file
+        (d / "settings.json").write_text('{"theme": "auto"}\n', encoding="utf-8")
+        (d / "backups").write_text("not a dir", encoding="utf-8")
+        r_bak = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_bak.returncode, 0)
+        self.assertIn("Backup path", r_bak.stderr)
+        self.assertNotIn("Traceback", r_bak.stderr)
+        (d / "backups").unlink()
+
+        # Managed file symlinked to a directory
+        target_dir = self.base / "some-dir"
+        target_dir.mkdir()
+        (d / "rules").mkdir()
+        os.symlink(target_dir, d / "rules" / "ponytail-ultra.md")
+        r_sym_f = run_cli("--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_sym_f.returncode, 0, r_sym_f.stderr)
+        self.assertFalse((d / "rules" / "ponytail-ultra.md").is_symlink())
+        self.assertTrue(target_dir.is_dir())
+
+    def test_diff_without_trailing_newline_is_not_garbled(self) -> None:
+        # Bug 7: unified diff separates lines cleanly when settings.json lacks a trailing newline.
+        d = self.base / "bug7"
+        d.mkdir()
+        (d / "settings.json").write_text('{"theme":"auto"}', encoding="utf-8")
+        r = run_cli("--dry-run", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('}{', r.stdout)
+        self.assertNotIn('"+', r.stdout)
+        self.assertIn("\\ No newline at end of file", r.stdout)
+
+    def test_concurrent_managed_file_edit_detected(self) -> None:
+        # Bug 8: managed file modified between plan and apply aborts cleanly.
+        d = self.base / "bug8"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        rule_path = d / "rules" / "ponytail-ultra.md"
+        plan = MOD.build_uninstall_plan(d, force=False)
+        rule_path.write_text("# edited mid-prompt\n", encoding="utf-8")
+        with self.assertRaises(MOD.PatchError) as ctx:
+            MOD.apply_uninstall(plan)
+        self.assertIn("changed on disk", str(ctx.exception))
+        self.assertEqual(rule_path.read_text(), "# edited mid-prompt\n")
+        # settings.json must also remain untouched because pre-verify ran before mutating settings
+        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "adhd")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

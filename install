@@ -1,0 +1,1433 @@
+#!/usr/bin/env python3
+"""Non-destructive Claude Code config patcher for work machines.
+
+Configures Claude Code natively (no third-party plugins, skills, or hooks):
+  - ~/.claude/output-styles/adhd.md   (i-have-adhd output format)
+  - ~/.claude/rules/ponytail-ultra.md (ponytail ultra engineering rules)
+  - ~/.claude/settings.json           (patches only "outputStyle": "adhd")
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+STYLE_NAME = "adhd"
+STATE_FILENAME = ".work-claude-defaults-state.json"
+SCRIPT_DIR = Path(__file__).resolve().parent
+SRC_FILES = {
+    "style": SCRIPT_DIR / "output-styles" / "adhd.md",
+    "rule": SCRIPT_DIR / "rules" / "ponytail-ultra.md",
+}
+REL_DESTS = {
+    "style": Path("output-styles") / "adhd.md",
+    "rule": Path("rules") / "ponytail-ultra.md",
+}
+PLUGIN_CONFLICT_TOKENS = ("ponytail", "i-have-adhd")
+
+
+class PatchError(Exception):
+    """Expected, user-facing failure (never emit a raw traceback)."""
+
+
+# ---------------------------------------------------------------------------
+# Surgical single-key JSON object patcher
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class JsonMember:
+    key: str
+    key_start: int
+    key_end: int
+    val_start: int
+    val_end: int
+    comma_pos: Optional[int]
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def parse_top_level_object(raw: str, path_label: str) -> Tuple[Dict[str, Any], List[JsonMember], int, int]:
+    """Validate JSON object and return (parsed_dict, members, open_brace, close_brace)."""
+    if raw.strip() == "":
+        return {}, [], -1, -1
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise PatchError(f"Cannot parse {path_label}: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise PatchError(f"{path_label} must contain a JSON object at top level")
+
+    decoder = json.JSONDecoder()
+    n = len(raw)
+    pos = _skip_ws(raw, 0)
+    if pos >= n or raw[pos] != "{":
+        raise PatchError(f"{path_label} must start with '{{'")
+    open_brace = pos
+    pos = _skip_ws(raw, pos + 1)
+
+    members: List[JsonMember] = []
+    if pos < n and raw[pos] == "}":
+        close_brace = pos
+        if _skip_ws(raw, close_brace + 1) != n:
+            raise PatchError(f"Unexpected trailing content in {path_label}")
+        return parsed, members, open_brace, close_brace
+
+    while True:
+        pos = _skip_ws(raw, pos)
+        if pos >= n or raw[pos] != '"':
+            raise PatchError(f"Expected string key at offset {pos} in {path_label}")
+        try:
+            key, key_end = decoder.raw_decode(raw, pos)
+        except json.JSONDecodeError as exc:
+            raise PatchError(f"Cannot decode key in {path_label}: {exc}") from exc
+        key_start = pos
+
+        pos = _skip_ws(raw, key_end)
+        if pos >= n or raw[pos] != ":":
+            raise PatchError(f"Expected ':' after key {key!r} in {path_label}")
+        pos = _skip_ws(raw, pos + 1)
+
+        val_start = pos
+        try:
+            _, val_end = decoder.raw_decode(raw, val_start)
+        except json.JSONDecodeError as exc:
+            raise PatchError(f"Cannot decode value for {key!r} in {path_label}: {exc}") from exc
+
+        pos = _skip_ws(raw, val_end)
+        comma_pos: Optional[int] = None
+        if pos < n and raw[pos] == ",":
+            comma_pos = pos
+            members.append(JsonMember(key, key_start, key_end, val_start, val_end, comma_pos))
+            pos = _skip_ws(raw, pos + 1)
+            continue
+        if pos < n and raw[pos] == "}":
+            members.append(JsonMember(key, key_start, key_end, val_start, val_end, None))
+            close_brace = pos
+            break
+        raise PatchError(f"Unexpected character at offset {pos} in {path_label}")
+
+    if _skip_ws(raw, close_brace + 1) != n:
+        raise PatchError(f"Unexpected trailing content in {path_label}")
+
+    return parsed, members, open_brace, close_brace
+
+
+def _detect_newline(raw: str) -> str:
+    return "\r\n" if "\r\n" in raw else "\n"
+
+
+def _detect_indent(raw: str, members: List[JsonMember]) -> str:
+    if not members:
+        return "  "
+    first = members[0]
+    nl_idx = raw.rfind("\n", 0, first.key_start)
+    if nl_idx == -1:
+        return "  "
+    prefix = raw[nl_idx + 1 : first.key_start]
+    if prefix and all(c in " \t" for c in prefix):
+        return prefix
+    return "  "
+
+
+def _is_multiline_object(raw: str, open_brace: int, close_brace: int) -> bool:
+    return "\n" in raw[open_brace:close_brace]
+
+
+def _verify_json_invariant(patched: str, expected: Dict[str, Any], path_label: str) -> None:
+    try:
+        parsed_after = json.loads(patched)
+    except json.JSONDecodeError as exc:
+        raise PatchError(f"Internal error: patched {path_label} is not valid JSON: {exc}") from exc
+    if not isinstance(parsed_after, dict):
+        raise PatchError(f"Internal error: patched {path_label} is not a JSON object")
+    if parsed_after != expected or json.dumps(parsed_after, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise PatchError(f"Internal error: patched {path_label} failed semantic equality check; aborting")
+
+
+def patch_json_set_key(raw: str, key: str, value: Any, path_label: str) -> str:
+    """Set top-level `key` to `value` via minimal text splice, preserving all other bytes."""
+    encoded_val = json.dumps(value, ensure_ascii=False)
+    if raw.strip() == "":
+        patched = f'{{\n  "{key}": {encoded_val}\n}}\n'
+        _verify_json_invariant(patched, {key: value}, path_label)
+        return patched
+
+    parsed, members, open_brace, close_brace = parse_top_level_object(raw, path_label)
+    matches = [m for m in members if m.key == key]
+    if len(matches) > 1:
+        raise PatchError(f"{path_label} contains duplicate top-level {key!r} keys; fix manually first")
+
+    expected = dict(parsed)
+    expected[key] = value
+
+    if matches:
+        if parsed.get(key) == value and type(parsed.get(key)) is type(value):
+            return raw
+        m = matches[0]
+        patched = raw[: m.val_start] + encoded_val + raw[m.val_end :]
+        _verify_json_invariant(patched, expected, path_label)
+        return patched
+
+    nl = _detect_newline(raw)
+    if not members:
+        trailing_nl = nl if raw.endswith("\n") else ""
+        patched = raw[:open_brace] + "{" + nl + f'  "{key}": {encoded_val}' + nl + "}" + raw[close_brace + 1 :]
+        if not raw[close_brace + 1 :] and trailing_nl:
+            patched += trailing_nl
+        _verify_json_invariant(patched, expected, path_label)
+        return patched
+
+    last = members[-1]
+    if _is_multiline_object(raw, open_brace, close_brace):
+        indent = _detect_indent(raw, members)
+        insertion = f",{nl}{indent}{json.dumps(key, ensure_ascii=False)}: {encoded_val}"
+    else:
+        insertion = f", {json.dumps(key, ensure_ascii=False)}: {encoded_val}"
+
+    patched = raw[: last.val_end] + insertion + raw[last.val_end :]
+    _verify_json_invariant(patched, expected, path_label)
+    return patched
+
+
+def patch_json_delete_key(raw: str, key: str, path_label: str) -> str:
+    """Delete top-level `key` via minimal text splice, preserving all other bytes."""
+    if raw.strip() == "":
+        return raw
+
+    parsed, members, open_brace, close_brace = parse_top_level_object(raw, path_label)
+    matches = [m for m in members if m.key == key]
+    if len(matches) > 1:
+        raise PatchError(f"{path_label} contains duplicate top-level {key!r} keys; fix manually first")
+    if not matches:
+        return raw
+
+    expected = dict(parsed)
+    expected.pop(key, None)
+
+    if len(members) == 1:
+        patched = raw[: open_brace + 1] + raw[close_brace:]
+        _verify_json_invariant(patched, expected, path_label)
+        return patched
+
+    idx = next(i for i, m in enumerate(members) if m.key == key)
+    m = members[idx]
+    multiline = _is_multiline_object(raw, open_brace, close_brace)
+
+    if idx < len(members) - 1:
+        assert m.comma_pos is not None
+        if multiline:
+            line_start = raw.rfind("\n", 0, m.key_start)
+            after_comma_nl = raw.find("\n", m.comma_pos + 1)
+            only_ws_before = line_start != -1 and all(c in " \t" for c in raw[line_start + 1 : m.key_start])
+            only_ws_after = after_comma_nl != -1 and all(c in " \t\r" for c in raw[m.comma_pos + 1 : after_comma_nl])
+            if only_ws_before and only_ws_after:
+                patched = raw[: line_start + 1] + raw[after_comma_nl + 1 :]
+            else:
+                next_start = members[idx + 1].key_start
+                patched = raw[: m.key_start] + raw[next_start:]
+        else:
+            next_start = members[idx + 1].key_start
+            patched = raw[: m.key_start] + raw[next_start:]
+    else:
+        prev = members[idx - 1]
+        assert prev.comma_pos is not None
+        patched = raw[: prev.comma_pos] + raw[m.val_end :]
+
+    _verify_json_invariant(patched, expected, path_label)
+    return patched
+
+
+# ---------------------------------------------------------------------------
+# File / state helpers
+# ---------------------------------------------------------------------------
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_bytes_or_none(path: Path) -> Optional[bytes]:
+    if not os.path.lexists(path):
+        return None
+    if path.is_dir():
+        raise PatchError(f"Expected a file at {path}, but found a directory")
+    return path.read_bytes()
+
+
+def atomic_write_bytes(target: Path, data: bytes, mode: Optional[int] = None) -> None:
+    """Atomically write bytes to target, preserving permissions if it already exists."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        if os.path.lexists(target) and not os.path.islink(target):
+            mode = stat.S_IMODE(os.lstat(target).st_mode)
+        else:
+            mode = 0o644
+
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def resolve_settings_target(settings_path: Path) -> Path:
+    """Resolve symlinks on settings.json so dotfiles links stay linked."""
+    if os.path.islink(settings_path):
+        if not os.path.exists(settings_path):
+            link_dest = os.readlink(settings_path)
+            raise PatchError(f"{settings_path} is a broken symlink -> {link_dest}")
+        return Path(os.path.realpath(settings_path))
+    if settings_path.is_dir():
+        raise PatchError(f"Expected a file at {settings_path}, but found a directory")
+    return settings_path
+
+
+def check_writable_path(path: Path, manual_hint: Optional[str] = None) -> None:
+    """Preflight writeability for a file and its nearest existing parent directory."""
+    if os.path.lexists(path):
+        if path.is_dir():
+            raise PatchError(f"Expected a file at {path}, but found a directory")
+        if not os.access(path, os.W_OK):
+            msg = f"{path} is read-only (for example, managed by Nix or home-manager)."
+            if manual_hint:
+                msg += f"\nAdd manually:\n  {manual_hint}"
+            raise PatchError(msg)
+        if not os.access(path.parent, os.W_OK):
+            msg = f"Directory {path.parent} is not writable."
+            if manual_hint:
+                msg += f"\nAdd manually:\n  {manual_hint}"
+            raise PatchError(msg)
+        return
+
+    cur = path.parent
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if not cur.is_dir() or not os.access(cur, os.W_OK):
+        msg = f"Directory {cur} is not writable."
+        if manual_hint:
+            msg += f"\nAdd manually:\n  {manual_hint}"
+        raise PatchError(msg)
+
+
+def make_backup(path: Path, backup_dir: Path) -> Path:
+    if os.path.lexists(backup_dir) and not backup_dir.is_dir():
+        raise PatchError(f"Backup path {backup_dir} exists and is not a directory")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    dst = backup_dir / f"{path.name}.{ts}.{os.getpid()}.bak"
+    shutil.copy2(path, dst)
+    return dst
+
+
+def check_backup_dir(backup_dir: Path) -> None:
+    if os.path.lexists(backup_dir) and not backup_dir.is_dir():
+        raise PatchError(f"Backup path {backup_dir} exists and is not a directory")
+
+
+def known_hashes_for(state: Optional[Dict[str, Any]], key: str) -> set:
+    if not state:
+        return set()
+    entry = state.get("files", {}).get(key)
+    if not isinstance(entry, dict):
+        return set()
+    return {h for h in (entry.get("sha256"), entry.get("previousSha256")) if isinstance(h, str) and h}
+
+
+def load_state(state_path: Path) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Load state (supporting v1 migration). Returns (state_dict_or_None, is_v1)."""
+    if not os.path.lexists(state_path):
+        return None, False
+    if state_path.is_dir():
+        raise PatchError(f"State path {state_path} is a directory; remove or move it first")
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PatchError(f"Corrupt state file {state_path}: {exc}. Inspect or delete it before retrying.") from exc
+
+    if not isinstance(data, dict):
+        raise PatchError(f"Corrupt state file {state_path}: expected a JSON object.")
+
+    if data.get("version") == 2:
+        files = data.get("files")
+        if not isinstance(files, dict):
+            raise PatchError(f"Corrupt state file {state_path}: 'files' must be an object.")
+        return data, False
+
+    # v1 state migration: no per-file hashes, keeps previousOutputStyle and backups.
+    v1_backups = data.get("backups") if isinstance(data.get("backups"), dict) else {}
+    migrated = {
+        "version": 2,
+        "installedStyleName": data.get("installedStyleName", STYLE_NAME),
+        "hadOutputStyle": bool(data.get("hadOutputStyle", False)),
+        "previousOutputStyle": data.get("previousOutputStyle", None),
+        "files": {
+            key: {"sha256": None, "backup": v1_backups.get(key)}
+            for key in SRC_FILES
+        },
+    }
+    return migrated, True
+
+
+def unified_diff_text(before: str, after: str, label: str) -> str:
+    raw_lines = list(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{label}",
+            tofile=f"b/{label}",
+        )
+    )
+    out: List[str] = []
+    for line in raw_lines:
+        if not line.endswith("\n"):
+            out.append(line + "\n\\ No newline at end of file\n")
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Planning models
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FileAction:
+    key: str
+    dest: Path
+    kind: str  # create, update, adopt, noop, conflict, remove, restore, keep_unmanaged
+    src_bytes: Optional[bytes] = None
+    existing_bytes: Optional[bytes] = None
+    backup_to_restore: Optional[Path] = None
+    needs_backup: bool = False
+    is_symlink: bool = False
+    reason: str = ""
+
+
+@dataclass
+class SettingsAction:
+    settings_path: Path
+    target_path: Path
+    kind: str  # create, patch, noop, leave_other
+    orig_bytes: Optional[bytes] = None
+    new_bytes: Optional[bytes] = None
+    orig_mode: Optional[int] = None
+    reason: str = ""
+
+
+@dataclass
+class Plan:
+    command: str
+    claude_dir: Path
+    state_path: Path
+    backup_dir: Path
+    existing_state: Optional[Dict[str, Any]]
+    state_was_v1: bool
+    file_actions: List[FileAction] = field(default_factory=list)
+    settings_action: Optional[SettingsAction] = None
+    conflicts: List[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Install planning & execution
+# ---------------------------------------------------------------------------
+
+
+def build_install_plan(claude_dir: Path, force: bool) -> Plan:
+    state_path = claude_dir / STATE_FILENAME
+    backup_dir = claude_dir / "backups"
+    state, state_was_v1 = load_state(state_path)
+
+    plan = Plan(
+        command="install",
+        claude_dir=claude_dir,
+        state_path=state_path,
+        backup_dir=backup_dir,
+        existing_state=state,
+        state_was_v1=state_was_v1,
+    )
+
+    for key, src_path in SRC_FILES.items():
+        if not src_path.is_file():
+            raise PatchError(f"Source file missing: {src_path}")
+        src_bytes = src_path.read_bytes()
+        src_hash = sha256_bytes(src_bytes)
+        dest = claude_dir / REL_DESTS[key]
+
+        if os.path.lexists(dest) and dest.is_dir() and not os.path.islink(dest):
+            raise PatchError(f"Cannot install {dest}: destination is a directory")
+
+        is_sym = os.path.islink(dest)
+        known_hashes = known_hashes_for(state, key)
+        recorded_hash = None
+        if state and isinstance(state.get("files", {}).get(key), dict):
+            recorded_hash = state["files"][key].get("sha256")
+
+        if not os.path.lexists(dest):
+            check_writable_path(dest)
+            plan.file_actions.append(FileAction(key=key, dest=dest, kind="create", src_bytes=src_bytes))
+            continue
+
+        if is_sym:
+            existing_bytes = dest.read_bytes() if dest.is_file() else None
+            if force:
+                check_writable_path(dest.parent / ".probe_placeholder")
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="update",
+                        src_bytes=src_bytes,
+                        existing_bytes=existing_bytes,
+                        needs_backup=existing_bytes is not None,
+                        is_symlink=True,
+                        reason="replacing symlink (--force)",
+                    )
+                )
+            else:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="conflict",
+                        src_bytes=src_bytes,
+                        existing_bytes=existing_bytes,
+                        is_symlink=True,
+                        reason=f"{dest} is a symlink (-> {os.readlink(dest)}); pass --force to replace",
+                    )
+                )
+                plan.conflicts.append(f"{dest} is a symlink (-> {os.readlink(dest)})")
+            continue
+
+        existing_bytes = dest.read_bytes()
+        existing_hash = sha256_bytes(existing_bytes)
+
+        if existing_hash in known_hashes:
+            if existing_hash == src_hash and existing_hash == recorded_hash:
+                plan.file_actions.append(
+                    FileAction(key=key, dest=dest, kind="noop", src_bytes=src_bytes, existing_bytes=existing_bytes)
+                )
+            else:
+                check_writable_path(dest)
+                plan.file_actions.append(
+                    FileAction(key=key, dest=dest, kind="update", src_bytes=src_bytes, existing_bytes=existing_bytes)
+                )
+        elif existing_hash == src_hash:
+            # Matches repo content (no state, or v1 state without hash): adopt cleanly.
+            plan.file_actions.append(
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="adopt",
+                    src_bytes=src_bytes,
+                    existing_bytes=existing_bytes,
+                    reason="matches repo; recording ownership",
+                )
+            )
+        else:
+            if force:
+                check_writable_path(dest)
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="update",
+                        src_bytes=src_bytes,
+                        existing_bytes=existing_bytes,
+                        needs_backup=True,
+                        reason="overwriting local changes (--force, backup first)",
+                    )
+                )
+            else:
+                why = "modified locally since install" if known_hashes else "exists and is not managed by this patcher"
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="conflict",
+                        src_bytes=src_bytes,
+                        existing_bytes=existing_bytes,
+                        reason=f"{dest} {why}; pass --force to back up and overwrite",
+                    )
+                )
+                plan.conflicts.append(f"{dest} {why}")
+
+    # Plan settings.json patch
+    settings_path = claude_dir / "settings.json"
+    target_path = resolve_settings_target(settings_path)
+    manual_hint = f'In {target_path}, set: "outputStyle": "{STYLE_NAME}"'
+
+    if os.path.lexists(target_path):
+        orig_bytes = target_path.read_bytes()
+        orig_mode = stat.S_IMODE(os.lstat(target_path).st_mode)
+        try:
+            orig_text = orig_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PatchError(f"{target_path} is not valid UTF-8: {exc}") from exc
+        patched_text = patch_json_set_key(orig_text, "outputStyle", STYLE_NAME, str(target_path))
+        new_bytes = patched_text.encode("utf-8")
+        if new_bytes == orig_bytes:
+            plan.settings_action = SettingsAction(
+                settings_path=settings_path,
+                target_path=target_path,
+                kind="noop",
+                orig_bytes=orig_bytes,
+                new_bytes=new_bytes,
+                orig_mode=orig_mode,
+            )
+        else:
+            check_writable_path(target_path, manual_hint=manual_hint)
+            plan.settings_action = SettingsAction(
+                settings_path=settings_path,
+                target_path=target_path,
+                kind="patch",
+                orig_bytes=orig_bytes,
+                new_bytes=new_bytes,
+                orig_mode=orig_mode,
+            )
+    else:
+        check_writable_path(target_path, manual_hint=manual_hint)
+        new_text = patch_json_set_key("", "outputStyle", STYLE_NAME, str(target_path))
+        plan.settings_action = SettingsAction(
+            settings_path=settings_path,
+            target_path=target_path,
+            kind="create",
+            orig_bytes=None,
+            new_bytes=new_text.encode("utf-8"),
+            orig_mode=0o600,
+        )
+
+    # Ensure state path & backup dir are writable if we will write anything
+    if plan_has_changes(plan):
+        check_writable_path(state_path)
+        will_backup = (
+            (plan.settings_action is not None and plan.settings_action.kind == "patch")
+            or any(fa.needs_backup for fa in plan.file_actions)
+        )
+        if will_backup:
+            check_backup_dir(backup_dir)
+
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Uninstall planning & execution
+# ---------------------------------------------------------------------------
+
+
+def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
+    state_path = claude_dir / STATE_FILENAME
+    backup_dir = claude_dir / "backups"
+    state, state_was_v1 = load_state(state_path)
+
+    plan = Plan(
+        command="uninstall",
+        claude_dir=claude_dir,
+        state_path=state_path,
+        backup_dir=backup_dir,
+        existing_state=state,
+        state_was_v1=state_was_v1,
+    )
+
+    # Validate & plan settings.json FIRST so malformed JSON never leaves half-uninstalled state.
+    settings_path = claude_dir / "settings.json"
+    target_path = resolve_settings_target(settings_path)
+    if os.path.lexists(target_path):
+        orig_bytes = target_path.read_bytes()
+        orig_mode = stat.S_IMODE(os.lstat(target_path).st_mode)
+        try:
+            orig_text = orig_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PatchError(f"{target_path} is not valid UTF-8: {exc}") from exc
+
+        parsed, members, _, _ = parse_top_level_object(orig_text, str(target_path))
+        if len([m for m in members if m.key == "outputStyle"]) > 1:
+            raise PatchError(f"{target_path} contains duplicate top-level 'outputStyle' keys; fix manually first")
+
+        cur_style = parsed.get("outputStyle")
+        if cur_style != STYLE_NAME:
+            plan.settings_action = SettingsAction(
+                settings_path=settings_path,
+                target_path=target_path,
+                kind="leave_other",
+                orig_bytes=orig_bytes,
+                new_bytes=orig_bytes,
+                orig_mode=orig_mode,
+                reason=f"outputStyle is {cur_style!r} (not {STYLE_NAME!r}); leaving untouched",
+            )
+        elif state is None and not force:
+            plan.settings_action = SettingsAction(
+                settings_path=settings_path,
+                target_path=target_path,
+                kind="leave_other",
+                orig_bytes=orig_bytes,
+                new_bytes=orig_bytes,
+                orig_mode=orig_mode,
+                reason="no state file found; leaving settings.json untouched (pass --force to remove outputStyle)",
+            )
+            plan.conflicts.append(f"{target_path} has outputStyle={STYLE_NAME!r} with no state file")
+        else:
+            had_prev = bool(state.get("hadOutputStyle", False)) if state else False
+            prev_val = state.get("previousOutputStyle", None) if state else None
+            if had_prev:
+                new_text = patch_json_set_key(orig_text, "outputStyle", prev_val, str(target_path))
+            else:
+                new_text = patch_json_delete_key(orig_text, "outputStyle", str(target_path))
+            manual_hint = f'In {target_path}, revert "outputStyle"'
+            check_writable_path(target_path, manual_hint=manual_hint)
+            plan.settings_action = SettingsAction(
+                settings_path=settings_path,
+                target_path=target_path,
+                kind="patch",
+                orig_bytes=orig_bytes,
+                new_bytes=new_text.encode("utf-8"),
+                orig_mode=orig_mode,
+            )
+    else:
+        plan.settings_action = SettingsAction(
+            settings_path=settings_path,
+            target_path=target_path,
+            kind="noop",
+            reason="settings.json not found",
+        )
+
+    # Plan managed file removal / restoration using SHA-256 ownership
+    for key, src_path in SRC_FILES.items():
+        dest = claude_dir / REL_DESTS[key]
+        if not os.path.lexists(dest):
+            plan.file_actions.append(FileAction(key=key, dest=dest, kind="noop", reason="not present"))
+            continue
+
+        if dest.is_dir() and not os.path.islink(dest):
+            plan.file_actions.append(
+                FileAction(key=key, dest=dest, kind="keep_unmanaged", reason=f"{dest} is a directory; leaving untouched")
+            )
+            plan.conflicts.append(f"{dest} is a directory")
+            continue
+
+        is_sym = os.path.islink(dest)
+        existing_bytes = dest.read_bytes() if (not is_sym or dest.is_file()) else None
+        existing_hash = sha256_bytes(existing_bytes) if existing_bytes is not None else None
+        src_hash = sha256_bytes(src_path.read_bytes()) if src_path.is_file() else None
+
+        entry = state.get("files", {}).get(key) if state else None
+        known_hashes = known_hashes_for(state, key)
+        backup_str = entry.get("backup") if isinstance(entry, dict) else None
+        backup_path = Path(backup_str) if backup_str else None
+        if backup_path and not backup_path.is_file():
+            backup_path = None
+
+        owned = False
+        if not is_sym and existing_hash is not None:
+            if existing_hash in known_hashes:
+                owned = True
+            elif state_was_v1 and src_hash is not None and existing_hash == src_hash:
+                owned = True
+
+        if owned:
+            check_writable_path(dest)
+            if backup_path is not None:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="restore",
+                        existing_bytes=existing_bytes,
+                        backup_to_restore=backup_path,
+                    )
+                )
+            else:
+                plan.file_actions.append(
+                    FileAction(key=key, dest=dest, kind="remove", existing_bytes=existing_bytes)
+                )
+        elif force:
+            check_writable_path(dest if not is_sym else dest.parent / ".probe_placeholder")
+            if backup_path is not None:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="restore",
+                        existing_bytes=existing_bytes,
+                        backup_to_restore=backup_path,
+                        needs_backup=existing_bytes is not None,
+                        is_symlink=is_sym,
+                        reason="backing up local changes and restoring original (--force)",
+                    )
+                )
+            else:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="remove",
+                        existing_bytes=existing_bytes,
+                        needs_backup=existing_bytes is not None,
+                        is_symlink=is_sym,
+                        reason="backing up and removing (--force)",
+                    )
+                )
+        else:
+            if is_sym:
+                why = f"{dest} is a symlink; keeping"
+            elif state is None:
+                why = f"{dest} is not tracked by state; keeping (pass --force to back up and remove)"
+            else:
+                why = f"{dest} has local edits; keeping (pass --force to back up and remove)"
+            plan.file_actions.append(
+                FileAction(key=key, dest=dest, kind="keep_unmanaged", existing_bytes=existing_bytes, is_symlink=is_sym, reason=why)
+            )
+            plan.conflicts.append(why)
+
+    if plan_has_changes(plan):
+        will_backup = (
+            (plan.settings_action is not None and plan.settings_action.kind == "patch")
+            or any(fa.needs_backup for fa in plan.file_actions)
+        )
+        if will_backup:
+            check_backup_dir(backup_dir)
+
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Diff rendering, confirmation, and apply
+# ---------------------------------------------------------------------------
+
+
+def plan_has_changes(plan: Plan) -> bool:
+    for fa in plan.file_actions:
+        if fa.kind in ("create", "update", "adopt", "remove", "restore"):
+            return True
+    if plan.settings_action and plan.settings_action.kind in ("create", "patch"):
+        return True
+    if plan.command == "uninstall" and plan.existing_state is not None and not plan.conflicts:
+        return True
+    return False
+
+
+def render_plan(plan: Plan) -> None:
+    print(f"Target Claude dir: {plan.claude_dir}")
+    for fa in plan.file_actions:
+        rel = str(REL_DESTS[fa.key])
+        if fa.kind == "noop":
+            print(f"  [ok]       {rel} (no change)")
+        elif fa.kind == "adopt":
+            print(f"  [adopt]    {rel} ({fa.reason})")
+        elif fa.kind == "create":
+            print(f"  [create]   {rel}")
+            diff = unified_diff_text("", (fa.src_bytes or b"").decode("utf-8", errors="replace"), rel)
+            if diff:
+                print(diff, end="")
+        elif fa.kind == "update":
+            note = f" ({fa.reason})" if fa.reason else ""
+            print(f"  [update]   {rel}{note}")
+            before = (fa.existing_bytes or b"").decode("utf-8", errors="replace")
+            after = (fa.src_bytes or b"").decode("utf-8", errors="replace")
+            diff = unified_diff_text(before, after, rel)
+            if diff:
+                print(diff, end="")
+        elif fa.kind == "remove":
+            note = f" ({fa.reason})" if fa.reason else ""
+            print(f"  [remove]   {rel}{note}")
+        elif fa.kind == "restore":
+            note = f" ({fa.reason})" if fa.reason else ""
+            print(f"  [restore]  {rel} <- {fa.backup_to_restore}{note}")
+            before = (fa.existing_bytes or b"").decode("utf-8", errors="replace")
+            after = fa.backup_to_restore.read_text(encoding="utf-8", errors="replace") if fa.backup_to_restore else ""
+            diff = unified_diff_text(before, after, rel)
+            if diff:
+                print(diff, end="")
+        elif fa.kind == "conflict":
+            print(f"  [CONFLICT] {fa.reason}")
+            if fa.existing_bytes is not None and fa.src_bytes is not None:
+                before = fa.existing_bytes.decode("utf-8", errors="replace")
+                after = fa.src_bytes.decode("utf-8", errors="replace")
+                diff = unified_diff_text(before, after, rel)
+                if diff:
+                    print(diff, end="")
+        elif fa.kind == "keep_unmanaged":
+            print(f"  [keep]     {fa.reason}")
+
+    sa = plan.settings_action
+    if sa:
+        label = "settings.json"
+        if sa.target_path != sa.settings_path:
+            label = f"settings.json -> {sa.target_path}"
+        if sa.kind == "noop":
+            print(f"  [ok]       {label} (no change)")
+        elif sa.kind == "leave_other":
+            print(f"  [keep]     {label}: {sa.reason}")
+        elif sa.kind in ("create", "patch"):
+            tag = "[create]" if sa.kind == "create" else "[patch] "
+            print(f"  {tag}  {label}")
+            before = (sa.orig_bytes or b"").decode("utf-8", errors="replace")
+            after = (sa.new_bytes or b"").decode("utf-8", errors="replace")
+            diff = unified_diff_text(before, after, label)
+            if diff:
+                print(diff, end="")
+
+
+def confirm_apply(yes: bool) -> bool:
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        raise PatchError("Refusing to modify files without a TTY. Re-run with --yes (or preview with --dry-run).")
+    try:
+        answer = input("Apply these changes? [y/N] ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+def verify_settings_unchanged(sa: SettingsAction) -> None:
+    """Abort if settings.json changed on disk between plan and apply."""
+    if sa.orig_bytes is None:
+        if os.path.lexists(sa.target_path):
+            raise PatchError(f"{sa.target_path} appeared while preparing changes; re-run to inspect and retry.")
+        return
+    if not os.path.lexists(sa.target_path):
+        raise PatchError(f"{sa.target_path} disappeared while preparing changes; re-run to inspect and retry.")
+    current = sa.target_path.read_bytes()
+    if current != sa.orig_bytes:
+        raise PatchError(f"{sa.target_path} changed on disk since planning (possibly by Claude Code); re-run to retry safely.")
+
+
+def verify_file_unchanged(fa: FileAction) -> None:
+    """Abort if a managed destination file changed on disk between plan and apply."""
+    if fa.is_symlink:
+        if not os.path.islink(fa.dest):
+            raise PatchError(f"{fa.dest} changed on disk since planning; re-run to retry safely.")
+        cur = fa.dest.read_bytes() if fa.dest.is_file() else None
+        if cur != fa.existing_bytes:
+            raise PatchError(f"{fa.dest} changed on disk since planning; re-run to retry safely.")
+        return
+
+    if fa.existing_bytes is None:
+        if os.path.lexists(fa.dest):
+            raise PatchError(f"{fa.dest} appeared on disk since planning; re-run to retry safely.")
+        return
+
+    if not os.path.lexists(fa.dest) or os.path.islink(fa.dest) or not fa.dest.is_file():
+        raise PatchError(f"{fa.dest} changed on disk since planning; re-run to retry safely.")
+    if fa.dest.read_bytes() != fa.existing_bytes:
+        raise PatchError(f"{fa.dest} changed on disk since planning; re-run to retry safely.")
+
+
+def apply_install(plan: Plan) -> None:
+    # Write order: backups -> state -> files -> settings LAST.
+    sa = plan.settings_action
+    assert sa is not None
+
+    # Inspect current settings.json value for accurate previousOutputStyle tracking.
+    cur_had_style = False
+    cur_style = None
+    if sa.orig_bytes is not None:
+        parsed, _, _, _ = parse_top_level_object(sa.orig_bytes.decode("utf-8"), str(sa.target_path))
+        cur_had_style = "outputStyle" in parsed
+        cur_style = parsed.get("outputStyle")
+
+    style_adopted = any(fa.key == "style" and fa.kind == "adopt" for fa in plan.file_actions)
+
+    # 1. Build next state (preserving original backups; updating previousOutputStyle when user switched away).
+    if plan.existing_state is not None:
+        next_state = json.loads(json.dumps(plan.existing_state))
+        if cur_style != STYLE_NAME:
+            next_state["hadOutputStyle"] = cur_had_style
+            next_state["previousOutputStyle"] = cur_style
+    else:
+        if cur_style == STYLE_NAME and style_adopted:
+            # Adopting a manual install (or recovered state): uninstall should remove outputStyle, not leave a dangling ref.
+            had_style = False
+            prev_style = None
+        else:
+            had_style = cur_had_style
+            prev_style = cur_style
+        next_state = {
+            "version": 2,
+            "installedStyleName": STYLE_NAME,
+            "hadOutputStyle": had_style,
+            "previousOutputStyle": prev_style,
+            "files": {},
+        }
+
+    # Verify files have not changed on disk since planning before making backups or writing.
+    for fa in plan.file_actions:
+        if fa.kind in ("create", "update", "adopt"):
+            verify_file_unchanged(fa)
+    if sa.kind in ("create", "patch"):
+        verify_settings_unchanged(sa)
+
+    # 2. Backups first
+    if sa.kind == "patch" and sa.orig_bytes is not None:
+        settings_backup = make_backup(sa.target_path, plan.backup_dir)
+        print(f"Backed up {sa.target_path} -> {settings_backup}")
+
+    prior_files = plan.existing_state.get("files", {}) if plan.existing_state else {}
+    for fa in plan.file_actions:
+        was_tracked = fa.key in prior_files
+        entry = next_state.setdefault("files", {}).setdefault(
+            fa.key, {"sha256": None, "previousSha256": None, "backup": None}
+        )
+        if fa.needs_backup and fa.existing_bytes is not None:
+            bak_src = Path(os.path.realpath(fa.dest)) if fa.is_symlink else fa.dest
+            bak = make_backup(bak_src, plan.backup_dir)
+            print(f"Backed up {fa.dest} -> {bak}")
+            # Only register as "user's original to restore on uninstall" if this file was never tracked by us.
+            if not was_tracked and not entry.get("backup"):
+                entry["backup"] = str(bak)
+        if fa.kind in ("create", "update", "adopt", "noop") and fa.src_bytes is not None:
+            new_hash = sha256_bytes(fa.src_bytes)
+            old_hash = entry.get("sha256")
+            if old_hash and old_hash != new_hash:
+                entry["previousSha256"] = old_hash
+            entry["sha256"] = new_hash
+
+    # 3. Write state BEFORE touching files or settings so a crash never loses original style/backups.
+    state_bytes = (json.dumps(next_state, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(plan.state_path, state_bytes, mode=0o600)
+
+    # 4. Write managed files BEFORE activating settings.json.
+    for fa in plan.file_actions:
+        if fa.kind in ("create", "update"):
+            assert fa.src_bytes is not None
+            verify_file_unchanged(fa)
+            if fa.is_symlink:
+                os.unlink(fa.dest)
+            atomic_write_bytes(fa.dest, fa.src_bytes, mode=0o644)
+            print(f"Installed {fa.dest}")
+        elif fa.kind == "adopt":
+            print(f"Adopted {fa.dest}")
+
+    # 5. Patch settings.json LAST (after verifying no concurrent modification).
+    if sa.kind in ("create", "patch"):
+        assert sa.new_bytes is not None
+        verify_settings_unchanged(sa)
+        atomic_write_bytes(sa.target_path, sa.new_bytes, mode=sa.orig_mode)
+        print(f"Patched {sa.target_path}: outputStyle = \"{STYLE_NAME}\"")
+
+    print("\nDone. Restart Claude Code to load the output style and rule.")
+
+
+def apply_uninstall(plan: Plan) -> None:
+    # Write order: settings FIRST -> files -> state LAST (keep state if conflicts remain).
+    sa = plan.settings_action
+    assert sa is not None
+
+    # Pre-verify files before mutating settings.json so a concurrent edit aborts cleanly.
+    for fa in plan.file_actions:
+        if fa.kind in ("remove", "restore"):
+            verify_file_unchanged(fa)
+    if sa.kind == "patch":
+        verify_settings_unchanged(sa)
+
+    # 1. Revert settings.json FIRST
+    if sa.kind == "patch":
+        assert sa.new_bytes is not None
+        verify_settings_unchanged(sa)
+        bak = make_backup(sa.target_path, plan.backup_dir)
+        print(f"Backed up {sa.target_path} -> {bak}")
+        atomic_write_bytes(sa.target_path, sa.new_bytes, mode=sa.orig_mode)
+        print(f"Reverted {sa.target_path}")
+
+    # 2. Remove or restore managed files
+    remaining_files: Dict[str, Any] = {}
+    for fa in plan.file_actions:
+        if fa.kind == "remove":
+            verify_file_unchanged(fa)
+            if fa.needs_backup and fa.existing_bytes is not None:
+                bak_src = Path(os.path.realpath(fa.dest)) if fa.is_symlink else fa.dest
+                bak = make_backup(bak_src, plan.backup_dir)
+                print(f"Backed up {fa.dest} -> {bak}")
+            os.unlink(fa.dest)
+            print(f"Removed {fa.dest}")
+        elif fa.kind == "restore":
+            assert fa.backup_to_restore is not None
+            verify_file_unchanged(fa)
+            if fa.needs_backup and fa.existing_bytes is not None:
+                bak_src = Path(os.path.realpath(fa.dest)) if fa.is_symlink else fa.dest
+                bak = make_backup(bak_src, plan.backup_dir)
+                print(f"Backed up {fa.dest} -> {bak}")
+            restored = fa.backup_to_restore.read_bytes()
+            restored_mode = stat.S_IMODE(os.lstat(fa.backup_to_restore).st_mode)
+            if fa.is_symlink:
+                os.unlink(fa.dest)
+            atomic_write_bytes(fa.dest, restored, mode=restored_mode)
+            print(f"Restored {fa.dest} <- {fa.backup_to_restore}")
+        elif fa.kind == "keep_unmanaged":
+            if plan.existing_state and fa.key in plan.existing_state.get("files", {}):
+                remaining_files[fa.key] = plan.existing_state["files"][fa.key]
+
+    # 3. Update or remove state LAST
+    if os.path.lexists(plan.state_path):
+        if plan.conflicts and plan.existing_state is not None:
+            kept_state = dict(plan.existing_state)
+            kept_state["files"] = remaining_files
+            atomic_write_bytes(plan.state_path, (json.dumps(kept_state, indent=2) + "\n").encode("utf-8"), mode=0o600)
+            print(f"Kept {plan.state_path} because some items were not removed.")
+        else:
+            os.unlink(plan.state_path)
+
+    print("\nUninstall complete. Restart Claude Code to apply.")
+
+
+# ---------------------------------------------------------------------------
+# Status & override detection
+# ---------------------------------------------------------------------------
+
+
+def _read_json_safe(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None, "not a JSON object"
+        return data, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _find_git_roots(cwd: Path) -> Tuple[Optional[Path], Optional[Path]]:
+    """Return (worktree_root, main_repo_root) if inside a git repository."""
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if top.returncode != 0 or not top.stdout.strip():
+            return None, None
+        wt_root = Path(top.stdout.strip()).resolve()
+
+        common = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if common.returncode == 0 and common.stdout.strip():
+            common_dir = Path(common.stdout.strip())
+            if not common_dir.is_absolute():
+                common_dir = (cwd / common_dir).resolve()
+            else:
+                common_dir = common_dir.resolve()
+            main_root = common_dir.parent if common_dir.name == ".git" else wt_root
+        else:
+            main_root = wt_root
+        return wt_root, main_root
+    except Exception:
+        return None, None
+
+
+def _managed_settings_paths() -> List[Path]:
+    override = os.environ.get("WORK_CLAUDE_MANAGED_DIR")
+    if override:
+        bases = [Path(override)]
+    else:
+        bases = [
+            Path("/Library/Application Support/ClaudeCode"),
+            Path("/etc/claude-code"),
+        ]
+    paths: List[Path] = []
+    for base in bases:
+        single = base / "managed-settings.json"
+        if single.is_file():
+            paths.append(single)
+        dropin = base / "managed-settings.d"
+        if dropin.is_dir():
+            paths.extend(sorted(p for p in dropin.glob("*.json") if p.is_file()))
+    return paths
+
+
+def _find_conflicting_plugins(settings: Optional[Dict[str, Any]]) -> List[str]:
+    if not settings:
+        return []
+    enabled = settings.get("enabledPlugins")
+    if not isinstance(enabled, dict):
+        return []
+    found: List[str] = []
+    for plugin_key, val in enabled.items():
+        if val and any(tok in str(plugin_key).lower() for tok in PLUGIN_CONFLICT_TOKENS):
+            found.append(str(plugin_key))
+    return found
+
+
+def do_status(claude_dir: Path) -> int:
+    state_path = claude_dir / STATE_FILENAME
+    state, state_was_v1 = load_state(state_path)
+    ok = True
+    warnings: List[str] = []
+
+    print(f"Target Claude dir: {claude_dir}")
+
+    # 1. Files
+    for key, src_path in SRC_FILES.items():
+        dest = claude_dir / REL_DESTS[key]
+        rel = str(REL_DESTS[key])
+        src_hash = sha256_bytes(src_path.read_bytes()) if src_path.is_file() else None
+        known_hashes = known_hashes_for(state, key)
+        recorded_hash = None
+        if state and isinstance(state.get("files", {}).get(key), dict):
+            recorded_hash = state["files"][key].get("sha256")
+
+        if not os.path.lexists(dest):
+            print(f"  {rel:<28} missing")
+            ok = False
+        elif dest.is_dir() and not os.path.islink(dest):
+            print(f"  {rel:<28} ERROR: directory")
+            ok = False
+        elif os.path.islink(dest):
+            print(f"  {rel:<28} symlink -> {os.readlink(dest)} (unmanaged)")
+            ok = False
+        else:
+            try:
+                disk_hash = sha256_bytes(dest.read_bytes())
+            except OSError as exc:
+                print(f"  {rel:<28} ERROR: {exc}")
+                ok = False
+                continue
+            if disk_hash == src_hash:
+                tag = "installed (matches repo)" if (recorded_hash == disk_hash or state_was_v1) else "present (unmanaged, matches repo)"
+                if recorded_hash is None and not state_was_v1:
+                    ok = False
+                print(f"  {rel:<28} {tag}")
+            elif disk_hash in known_hashes:
+                print(f"  {rel:<28} installed (older version; run ./install to update)")
+                ok = False
+            elif known_hashes:
+                print(f"  {rel:<28} locally modified (drifted from installed version)")
+                ok = False
+            else:
+                print(f"  {rel:<28} present (differs from repo)")
+                ok = False
+
+    # 2. User settings.json
+    settings_path = claude_dir / "settings.json"
+    user_settings: Optional[Dict[str, Any]] = None
+    user_settings_resolved: Optional[Path] = None
+    if not os.path.lexists(settings_path):
+        print(f"  {'settings.json outputStyle':<28} unset (settings.json missing)")
+        ok = False
+    else:
+        try:
+            target = resolve_settings_target(settings_path)
+            user_settings_resolved = target.resolve()
+            raw = target.read_text(encoding="utf-8")
+            parsed, members, _, _ = parse_top_level_object(raw, str(target))
+            user_settings = parsed
+            dups = [m for m in members if m.key == "outputStyle"]
+            if len(dups) > 1:
+                print(f"  {'settings.json outputStyle':<28} ERROR: duplicate keys")
+                ok = False
+            elif parsed.get("outputStyle") == STYLE_NAME:
+                print(f"  {'settings.json outputStyle':<28} \"{STYLE_NAME}\" (set in user settings; confirm with /status)")
+            elif "outputStyle" not in parsed:
+                print(f"  {'settings.json outputStyle':<28} unset")
+                ok = False
+            else:
+                print(f"  {'settings.json outputStyle':<28} {parsed['outputStyle']!r} (expected \"{STYLE_NAME}\")")
+                ok = False
+        except (PatchError, OSError, UnicodeDecodeError) as exc:
+            print(f"  {'settings.json outputStyle':<28} ERROR: {exc}")
+            ok = False
+
+    # 3. Check duplicate plugins in user settings
+    for plugin in _find_conflicting_plugins(user_settings):
+        warnings.append(f"Duplicate plugin enabled in user settings: {plugin}")
+
+    # 4. Check project & local settings overrides:
+    #    - Shared .claude/settings.json is read from the session's working directory (cwd).
+    #    - .claude/settings.local.json is read from the git repo root (or main checkout in a worktree), or cwd if not in git.
+    cwd = Path.cwd().resolve()
+    wt_root, main_root = _find_git_roots(cwd)
+    project_candidates: List[Tuple[str, Path]] = []
+    seen_paths = set()
+    if user_settings_resolved is not None:
+        seen_paths.add(user_settings_resolved)
+    elif os.path.lexists(settings_path):
+        seen_paths.add(settings_path.resolve())
+
+    def add_candidate(label: str, path: Path) -> None:
+        if not path.is_file():
+            return
+        rp = path.resolve()
+        if rp not in seen_paths:
+            seen_paths.add(rp)
+            project_candidates.append((label, path))
+
+    add_candidate("project settings (cwd)", cwd / ".claude" / "settings.json")
+    if wt_root is not None:
+        add_candidate("project local settings", wt_root / ".claude" / "settings.local.json")
+        if main_root is not None and main_root != wt_root:
+            add_candidate("main worktree local settings", main_root / ".claude" / "settings.local.json")
+    else:
+        add_candidate("project local settings", cwd / ".claude" / "settings.local.json")
+
+    for label, path in project_candidates:
+        data, err = _read_json_safe(path)
+        if err:
+            warnings.append(f"Could not parse {label} ({path}): {err}")
+            continue
+        if data and "outputStyle" in data and data["outputStyle"] != STYLE_NAME:
+            warnings.append(f"Overridden by {label} ({path}): outputStyle = {data['outputStyle']!r}")
+        for plugin in _find_conflicting_plugins(data):
+            warnings.append(f"Duplicate plugin enabled in {label} ({path}): {plugin}")
+
+    # 5. Check managed settings overrides
+    for mpath in _managed_settings_paths():
+        data, err = _read_json_safe(mpath)
+        if err:
+            warnings.append(f"Could not parse managed settings ({mpath}): {err}")
+            continue
+        if data and "outputStyle" in data and data["outputStyle"] != STYLE_NAME:
+            warnings.append(f"Overridden by managed settings ({mpath}): outputStyle = {data['outputStyle']!r}")
+
+    if warnings:
+        print("\nWarnings:")
+        for w in warnings:
+            print(f"  - {w}")
+
+    print("\nNote: MDM/server-managed policies and --settings flags are not visible here; run /status and /doctor inside Claude Code to confirm effective settings.")
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="./install",
+        description=(
+            "Patch Claude Code natively (no plugins, skills, or hooks) with "
+            "i-have-adhd output formatting and ponytail ultra engineering rules."
+        ),
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="install",
+        choices=("install", "status", "uninstall"),
+        help="Action to run (default: install)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Show planned diffs without modifying anything")
+    parser.add_argument("-y", "--yes", action="store_true", help="Apply without interactive confirmation (required without a TTY)")
+    parser.add_argument("--force", action="store_true", help="Back up and proceed even when unmanaged/edited files conflict")
+    parser.add_argument(
+        "--claude-dir",
+        default=None,
+        help="Target Claude config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.claude_dir is not None:
+        if args.claude_dir.strip() == "":
+            raise PatchError("--claude-dir cannot be empty")
+        raw_dir = args.claude_dir
+    else:
+        env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if env_dir is not None:
+            if env_dir.strip() == "":
+                raise PatchError("CLAUDE_CONFIG_DIR is set to an empty string")
+            raw_dir = env_dir
+        else:
+            raw_dir = str(Path.home() / ".claude")
+
+    args.claude_dir_path = Path(raw_dir).expanduser().resolve()
+    return args
+
+
+def main(argv: List[str]) -> int:
+    try:
+        args = parse_args(argv)
+        claude_dir: Path = args.claude_dir_path
+
+        if args.command == "status":
+            return do_status(claude_dir)
+
+        if args.command == "install":
+            plan = build_install_plan(claude_dir, force=args.force)
+            render_plan(plan)
+            if plan.conflicts:
+                print("\nAborted due to conflicts above. Review the diff and re-run with --force to back up and overwrite.", file=sys.stderr)
+                return 1
+            if not plan_has_changes(plan):
+                print("\nAlready up to date.")
+                return 0
+            if args.dry_run:
+                print("\n[dry-run] No files were modified.")
+                return 0
+            if not confirm_apply(yes=args.yes):
+                print("Cancelled.")
+                return 1
+            apply_install(plan)
+            return 0
+
+        if args.command == "uninstall":
+            plan = build_uninstall_plan(claude_dir, force=args.force)
+            render_plan(plan)
+            if not plan_has_changes(plan):
+                if plan.conflicts:
+                    print("\nNothing removed (unmanaged/modified items were kept).", file=sys.stderr)
+                    return 1
+                print("\nNothing to uninstall.")
+                return 0
+            if args.dry_run:
+                print("\n[dry-run] No files were modified.")
+                return 0
+            if not confirm_apply(yes=args.yes):
+                print("Cancelled.")
+                return 1
+            apply_uninstall(plan)
+            return 1 if plan.conflicts else 0
+
+        return 2
+    except (PatchError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
