@@ -6,8 +6,8 @@ Patches your Claude Code user config natively—no third-party plugins, skills, 
 2. **`i-have-adhd` output formatting** via `~/.claude/output-styles/adhd.md` (`keep-coding-instructions: true`) + `"outputStyle": "adhd"` in `~/.claude/settings.json`.
 3. **`ponytail` ultra engineering behavior** via `~/.claude/rules/ponytail-ultra.md` (question unnecessary scope, write the smallest complete change).
 4. **Output-token & session-cost reduction** via:
-   - `~/.claude/rules/token-efficiency.md` (terse prose, no routine tool narration or echoing diffs, parallel tool batching, narrow reads, bounded shell output with `set -o pipefail`, subagent offloading for noisy searches, `/clear` & `/compact` reminders).
-   - `"autoCompactWindow": 200000` in `~/.claude/settings.json` (cuts the 400K default auto-compact window in half on 1M-context models to curb compounding context cost in long sessions, while staying capped to smaller models' windows).
+   - `~/.claude/rules/token-efficiency.md` (terse prose, no routine tool narration or echoing diffs, parallel tool batching, narrow reads, bounded shell output with `set -o pipefail`, subagent offloading for noisy searches, `/clear` & `/workdesk:handoff` / `/compact` reminders).
+   - `"autoCompactWindow": 200000` in `~/.claude/settings.json` (cuts the 400K default auto-compact window in half on 1M-context models as a fallback cap above Workdesk's 150K Auto-Handoff, while staying capped to smaller models' windows).
    - `"effortLevel": "medium"` in `~/.claude/settings.json` (sets default reasoning effort for older models such as Opus 4.8 that default to `high`; Opus/Sonnet/Haiku 5.5+ and Fable 5.2+ already default to `medium` and ignore top-level user `effortLevel`).
 5. **Test-Driven Development (TDD)** via `~/.claude/rules/tdd.md` (Red-Green-Refactor loop for non-trivial behavior changes and bug fixes, harmonized with `ponytail` minimalism).
 6. **Self-describing code & minimal comments** via `~/.claude/rules/self-describing-code.md` (clear domain-accurate names over comments on touched code; zero comments by default unless expressing non-obvious *why*, invariants, or `shortcut:` limits).

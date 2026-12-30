@@ -73,6 +73,7 @@ class ContentSanityTests(unittest.TestCase):
         self.assertIn("<!-- codegraph:start -->", claude_md)
         self.assertIn("<!-- codegraph:end -->", claude_md)
         self.assertIn("## CodeGraph", claude_md)
+        self.assertIn("Workdesk", claude_md)
 
         token_rule = (ROOT / "rules" / "token-efficiency.md").read_text(encoding="utf-8")
         self.assertNotIn("paths:", token_rule)
@@ -81,6 +82,7 @@ class ContentSanityTests(unittest.TestCase):
         self.assertIn("session cost", token_rule.lower())
         self.assertIn("set -o pipefail", token_rule)
         self.assertIn("ultrathink", token_rule)
+        self.assertIn("/workdesk:handoff", token_rule)
 
         tdd_rule = (ROOT / "rules" / "tdd.md").read_text(encoding="utf-8")
         self.assertNotIn("paths:", tdd_rule)

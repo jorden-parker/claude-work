@@ -15,6 +15,7 @@ Active by default for every session until the user says "stop tdd" or "normal mo
 
 - Test observable behavior and contracts (inputs, outputs, side effects, error conditions), not private implementation details, so refactoring does not break tests.
 - Keep tests fast, deterministic, and isolated. Match the repository's existing test runner, layout, and fixtures.
+- Inside a scoped plan or handoff step (e.g., Workdesk `step-worker` / `hard-step`), follow the step's named test and literal `Check:` command rather than adding unrelated tests outside the step's scope.
 
 ## When to skip (state in one line)
 

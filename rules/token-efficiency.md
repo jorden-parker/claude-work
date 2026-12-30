@@ -21,6 +21,6 @@ Input context compounds on every turn. Minimize turns and context bloat:
 - **Batch tool calls:** Issue independent `Read`, `Grep`, `Glob`, and edit calls in parallel in one turn instead of sequential round-trips.
 - **Read narrowly:** Locate files and lines with `Glob`/`Grep` before `Read`. Read bounded `offset`/`limit` ranges on large files instead of whole files. Do not re-read unchanged files already in context.
 - **Bound shell output:** Run targeted tests/checks (single file or case) while iterating and the full suite once at the end. Prefer quiet flags (`-q`, `--silent`); if piping noisy output (`| tail -n 40`, `| head -n 50`), use `set -o pipefail` so failures are never masked.
-- **Offload noisy exploration:** Delegate broad codebase searches or multi-file log triage to read-only subagents (e.g., `Explore`) when raw output would bloat the main context; use direct `Glob`/`Grep` for quick targeted lookups.
-- **Keep context fresh:** At task switches or after long debugging runs, suggest `/clear` (new task) or `/compact` (continuing the same task) in one line.
+- **Offload noisy exploration:** When the Agent tool is available, delegate broad codebase searches or multi-file log triage to read-only subagents (e.g., `Explore`) when raw output would bloat the main context; use direct `Glob`/`Grep` for quick targeted lookups.
+- **Keep context fresh:** At task switches, suggest `/clear`; to continue the same task in a fresh session, suggest `/workdesk:handoff` (or `/compact` when Workdesk is not active) in one line.
 - **Match effort to task:** Default reasoning effort is `medium`. For a genuinely hard architectural or debugging problem, mention `ultrathink` (single turn) or `/effort` then `s` (session-only)—avoid saving a permanent higher default.

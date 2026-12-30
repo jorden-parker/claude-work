@@ -1,6 +1,6 @@
 # Global Claude Code Instructions
 
-Follow the user rules in `~/.claude/rules/` and the active output style in `~/.claude/output-styles/`. Project `CLAUDE.md` files and organization managed policies take precedence when they conflict.
+Follow the user rules in `~/.claude/rules/` and the active output style in `~/.claude/output-styles/`. Project `CLAUDE.md` files, organization managed policies, and explicit Workdesk command/subagent specs (step scope, check commands, and report formats) take precedence when they conflict.
 
 ## Rule priorities
 
