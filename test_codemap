@@ -1,0 +1,1908 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import contextlib
+import gc
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+import warnings
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+BIN_CODEMAP = ROOT / "bin" / "codemap"
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from codemap.graph import build_graph, format_graph
+from codemap.parsers import detect_language, mask_comments_and_strings, parse_source
+from codemap.query import (
+    callees,
+    callers,
+    explore,
+    format_callees,
+    format_callers,
+    format_explore,
+    format_impact,
+    format_repo_map,
+    format_search,
+    format_status,
+    impact,
+    repo_map,
+    search,
+    split_symbol_spec,
+    status,
+)
+from codemap.store import CodeMapStore, gc_caches, get_db_path, resolve_repo_root
+
+
+def run_codemap(
+    *args: str,
+    cache_dir: Path,
+    cwd: Path | None = None,
+    extra_env: dict | None = None,
+) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["CLAUDE_CODEMAP_CACHE_DIR"] = str(cache_dir)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [str(BIN_CODEMAP), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(cwd) if cwd else str(ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def init_git_repo(repo_dir: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True, stdin=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test User"], check=True)
+
+
+class ParserTests(unittest.TestCase):
+    def test_python_parser_classes_routes_calls_and_imports(self) -> None:
+        src = '''
+import os
+from .core import BaseService as Svc
+
+class UserService(Svc):
+    """Manage user lifecycle records.
+
+    Second line ignored.
+    """
+    async def fetch_user(self, user_id: int) -> dict:
+        """Load a single user."""
+        super().audit()
+        return self._lookup(user_id)
+
+    def _lookup(self, user_id: int) -> dict:
+        return {}
+
+@app.get("/users")
+def list_users() -> list:
+    """List active users."""
+    return UserService().fetch_user(1)
+'''
+        parsed = parse_source(src, "app/users.py", "python")
+        self.assertIsNone(parsed.warning)
+        by_qname = {s.qualified_name: s for s in parsed.symbols}
+        self.assertIn("UserService", by_qname)
+        self.assertEqual(by_qname["UserService"].kind, "class")
+        self.assertEqual(by_qname["UserService"].doc, "Manage user lifecycle records.")
+        self.assertIn("UserService.fetch_user", by_qname)
+        self.assertEqual(by_qname["UserService.fetch_user"].kind, "method")
+        self.assertEqual(by_qname["UserService.fetch_user"].parent_qualified_name, "UserService")
+        self.assertTrue(by_qname["UserService.fetch_user"].signature.startswith("async def fetch_user"))
+        self.assertFalse(by_qname["UserService._lookup"].is_exported)
+        self.assertEqual(by_qname["list_users"].kind, "route")
+        self.assertEqual(by_qname["list_users"].metadata.get("route"), "GET /users")
+
+        rel_imports = [i for i in parsed.imports if i.level == 1]
+        self.assertEqual(len(rel_imports), 1)
+        self.assertEqual(rel_imports[0].source, "core")
+        self.assertEqual(rel_imports[0].imported_name, "BaseService")
+        self.assertEqual(rel_imports[0].alias, "Svc")
+
+        inherits = [e for e in parsed.edges if e.kind == "inherits"]
+        self.assertEqual(len(inherits), 1)
+        self.assertEqual(inherits[0].source_qualified_name, "UserService")
+        self.assertEqual(inherits[0].target_name, "Svc")
+
+        calls = {(e.source_qualified_name, e.receiver, e.target_name) for e in parsed.edges if e.kind == "calls"}
+        self.assertIn(("UserService.fetch_user", "super", "audit"), calls)
+        self.assertIn(("UserService.fetch_user", "self", "_lookup"), calls)
+
+    def test_python_syntax_error_resilience_and_shebang_detection(self) -> None:
+        bad = "def broken(:\n    pass\n"
+        parsed = parse_source(bad, "broken.py", "python")
+        self.assertIsNotNone(parsed.warning)
+        self.assertIn("SyntaxError", parsed.warning or "")
+        self.assertEqual(parsed.symbols, [])
+
+        self.assertEqual(detect_language(Path("install"), "#!/usr/bin/env python3"), "python")
+        self.assertEqual(detect_language(Path("script"), "#!/bin/bash"), "shell")
+        self.assertIsNone(detect_language(Path("README.md"), "# heading"))
+
+    def test_masker_preserves_line_numbers_and_eliminates_false_positives(self) -> None:
+        ts_src = '''// class FakeCommentClass { foo() {} }
+/*
+ * function fakeBlockFn() { ghostCall(); }
+ */
+const msg = "class FakeStringClass { bar() { evilCall(); } }";
+const tmpl = `prefix ${realHelper()} class FakeTemplate {}`;
+const pattern = /class FakeRegex()/g;
+export class RealService extends BaseSvc implements Runnable {
+  runTask(x: number): void {
+    this.finish(x);
+  }
+  private finish(n: number): void {
+    realHelper(n);
+  }
+}
+export const computeScore = (v: number): number => realHelper(v);
+'''
+        masked = mask_comments_and_strings(ts_src, "typescript")
+        self.assertEqual(len(masked), len(ts_src))
+        self.assertEqual(masked.count("\n"), ts_src.count("\n"))
+
+        parsed = parse_source(ts_src, "src/service.ts", "typescript")
+        names = {s.qualified_name for s in parsed.symbols}
+        self.assertEqual(names, {"RealService", "RealService.runTask", "RealService.finish", "computeScore"})
+        called_targets = {e.target_name for e in parsed.edges if e.kind == "calls"}
+        self.assertIn("realHelper", called_targets)
+        self.assertIn("finish", called_targets)
+        self.assertNotIn("ghostCall", called_targets)
+        self.assertNotIn("evilCall", called_targets)
+        edge_kinds = {(e.source_qualified_name, e.kind, e.target_name) for e in parsed.edges}
+        self.assertIn(("RealService", "inherits", "BaseSvc"), edge_kinds)
+        self.assertIn(("RealService", "implements", "Runnable"), edge_kinds)
+
+    def test_go_rust_java_kotlin_and_generic_parsers(self) -> None:
+        go_src = '''package store
+
+import (
+    "fmt"
+    "example.com/app/internal/db"
+)
+
+// Repo manages records.
+type Repo struct {
+    conn *db.Conn
+}
+
+func (r *Repo) Save(id string) error {
+    r.validate(id)
+    fmt.Println(id)
+    return nil
+}
+
+func (r *Repo) validate(id string) bool {
+    return len(id) > 0
+}
+'''
+        go_res = parse_source(go_src, "internal/store/repo.go", "go")
+        go_syms = {s.qualified_name: s for s in go_res.symbols}
+        self.assertIn("Repo", go_syms)
+        self.assertEqual(go_syms["Repo"].kind, "struct")
+        self.assertEqual(go_syms["Repo"].doc, "Repo manages records.")
+        self.assertIn("Repo.Save", go_syms)
+        self.assertTrue(go_syms["Repo.Save"].is_exported)
+        self.assertFalse(go_syms["Repo.validate"].is_exported)
+        go_calls = {(e.source_qualified_name, e.receiver, e.target_name) for e in go_res.edges if e.kind == "calls"}
+        self.assertIn(("Repo.Save", "self", "validate"), go_calls)
+
+        rust_src = '''use crate::net::{Client, Packet as Pkt};
+
+/* nested /* comment with fn fake_fn() {} */ still comment */
+pub trait Handler {
+    fn handle(&self);
+}
+
+pub struct Worker<'a> {
+    tag: &'a str,
+}
+
+impl<'a> Handler for Worker<'a> {
+    fn handle(&self) {
+        let raw = r#"fn fake_raw() {}"#;
+        self.dispatch();
+    }
+}
+
+impl<'a> Worker<'a> {
+    pub fn dispatch(&self) {}
+}
+'''
+        rs_res = parse_source(rust_src, "src/worker.rs", "rust")
+        rs_syms = {s.qualified_name for s in rs_res.symbols}
+        self.assertEqual(rs_syms, {"Handler", "Worker", "Worker.handle", "Worker.dispatch"})
+        rs_impls = [(e.source_qualified_name, e.kind, e.target_name) for e in rs_res.edges if e.kind == "implements"]
+        self.assertIn(("Worker", "implements", "Handler"), rs_impls)
+
+        java_src = '''import com.acme.BaseHandler;
+
+public class OrderHandler extends BaseHandler implements Auditable {
+    public void processOrder(int id) {
+        this.recordAudit(id);
+    }
+    private void recordAudit(int id) {}
+}
+'''
+        java_res = parse_source(java_src, "OrderHandler.java", "java")
+        self.assertEqual(
+            {s.qualified_name for s in java_res.symbols},
+            {"OrderHandler", "OrderHandler.processOrder", "OrderHandler.recordAudit"},
+        )
+
+        kt_src = '''import com.acme.BaseRepo
+
+class UserRepo : BaseRepo() {
+    fun loadUser(id: Int): String = fetchRow(id)
+}
+'''
+        kt_res = parse_source(kt_src, "UserRepo.kt", "kotlin")
+        self.assertIn("UserRepo", {s.qualified_name for s in kt_res.symbols})
+        self.assertIn("UserRepo.loadUser", {s.qualified_name for s in kt_res.symbols})
+
+        sh_res = parse_source("#!/usr/bin/env bash\nsetup_env() {\n  echo hi\n}\n", "deploy.sh", "shell")
+        self.assertEqual([s.name for s in sh_res.symbols], ["setup_env"])
+
+
+class StoreAndQueryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "sample_repo"
+        self.repo.mkdir()
+        self.cache = self.base / "cache"
+        self.cache.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_incremental_sync_gitignore_binary_large_and_gc(self) -> None:
+        self._write(".gitignore", "ignored_dir/\n*.gen.py\n")
+        self._write("ignored_dir/secret.py", "def should_ignore():\n    pass\n")
+        self._write("auto.gen.py", "def generated():\n    pass\n")
+        self._write("src/core.py", "def compute_total(x):\n    return x + 1\n")
+        self._write("src/app.py", "from src.core import compute_total\n\ndef run():\n    return compute_total(5)\n")
+        (self.repo / "src" / "blob.py").write_bytes(b"\x00\x01binary_data")
+        self._write("src/huge.py", "def big():\n    pass\n" + ("# pad\n" * 200))
+
+        old_max = os.environ.get("CODEMAP_MAX_FILE_BYTES")
+        os.environ["CODEMAP_MAX_FILE_BYTES"] = "500"
+        try:
+            with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+                s1 = store.sync()
+                self.assertEqual(s1.added, 2)
+                indexed_paths = {r["path"] for r in store.conn.execute("SELECT path FROM files").fetchall()}
+                self.assertEqual(indexed_paths, {"src/core.py", "src/app.py"})
+                # Never writes inside target repo
+                self.assertFalse(any(p.suffix == ".db" for p in self.repo.rglob("*")))
+
+                # Unchanged mtime/size skips without re-parse
+                s2 = store.sync()
+                self.assertEqual(s2.unchanged, 2)
+                self.assertEqual(s2.modified, 0)
+
+                # Touch mtime without changing contents -> SHA-256 skip
+                core_path = self.repo / "src" / "core.py"
+                future = time.time() + 10
+                os.utime(core_path, (future, future))
+                s3 = store.sync()
+                self.assertEqual(s3.unchanged, 2)
+                self.assertEqual(s3.modified, 0)
+
+                # Modify + delete cleans up symbols and symbols_fts
+                self._write("src/core.py", "def compute_total(x):\n    return x + 2\n\ndef helper_new():\n    return 1\n")
+                (self.repo / "src" / "app.py").unlink()
+                s4 = store.sync()
+                self.assertEqual(s4.modified, 1)
+                self.assertEqual(s4.deleted, 1)
+                fts_count = store.conn.execute("SELECT COUNT(*) FROM symbols_fts").fetchone()[0]
+                sym_count = store.conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+                self.assertEqual(fts_count, sym_count)
+                self.assertEqual(sym_count, 2)
+        finally:
+            if old_max is None:
+                os.environ.pop("CODEMAP_MAX_FILE_BYTES", None)
+            else:
+                os.environ["CODEMAP_MAX_FILE_BYTES"] = old_max
+
+        # Create a second orphaned cache DB and test gc_caches (dry_run and actual delete)
+        orphan_repo = self.base / "deleted_repo"
+        orphan_repo.mkdir()
+        (orphan_repo / "a.py").write_text("def x():\n    pass\n", encoding="utf-8")
+        with CodeMapStore(orphan_repo, cache_dir=self.cache) as orphan_store:
+            orphan_store.sync()
+            orphan_db = orphan_store.db_path
+        (orphan_repo / "a.py").unlink()
+        orphan_repo.rmdir()
+
+        dry = gc_caches(max_age_days=30, dry_run=True, cache_dir=self.cache)
+        self.assertEqual(len(dry["removed"]), 1)
+        self.assertTrue(orphan_db.exists())
+
+        real_gc = gc_caches(max_age_days=30, dry_run=False, cache_dir=self.cache)
+        self.assertEqual(len(real_gc["removed"]), 1)
+        self.assertFalse(orphan_db.exists())
+
+    def test_git_worktree_db_isolation(self) -> None:
+        init_git_repo(self.repo)
+        self._write("main.py", "def entry():\n    return 1\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "init"], check=True)
+
+        wt_dir = self.base / "sample_repo_wt"
+        subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "add", "-q", "-b", "feat", str(wt_dir)],
+            check=True,
+        )
+        root_main = resolve_repo_root(self.repo)
+        root_wt = resolve_repo_root(wt_dir)
+        self.assertNotEqual(root_main, root_wt)
+        self.assertNotEqual(get_db_path(root_main, self.cache), get_db_path(root_wt, self.cache))
+
+    def test_resolution_queries_disambiguation_impact_and_fts_fallback(self) -> None:
+        self._write(
+            "pkg/base.py",
+            """class BaseEngine:
+    \"\"\"Shared engine base.\"\"\"
+    def validate_token(self, tok: str) -> bool:
+        return bool(tok)
+""",
+        )
+        self._write(
+            "pkg/auth.py",
+            """from pkg.base import BaseEngine
+
+class AuthEngine(BaseEngine):
+    \"\"\"Authenticate API requests.\"\"\"
+    def authenticate(self, tok: str) -> bool:
+        if not self.validate_token(tok):
+            return False
+        return self.issue_session(tok)
+
+    def issue_session(self, tok: str) -> bool:
+        return len(tok) > 3
+
+def reset():
+    return True
+""",
+        )
+        self._write(
+            "pkg/api.py",
+            """from pkg.auth import AuthEngine
+
+@app.post("/login")
+def login_handler(tok: str) -> bool:
+    \"\"\"Handle user login endpoint.\"\"\"
+    engine = AuthEngine()
+    return engine.authenticate(tok)
+
+def reset():
+    return False
+""",
+        )
+        self._write(
+            "tests/test_auth.py",
+            """from pkg.auth import AuthEngine
+
+def test_authenticate():
+    engine = AuthEngine()
+    assert engine.authenticate("secret")
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+
+            # 1. Explore demotes test files unless query mentions "test" and enforces budgets
+            exp = explore(store, "authenticate", max_symbols=4, max_lines=10, max_chars=400)
+            self.assertGreaterEqual(len(exp["seeds"]), 1)
+            self.assertEqual(exp["seeds"][0]["path"], "pkg/auth.py")
+            total_code_chars = sum(len(ex["code"]) for ex in exp["excerpts"])
+            self.assertLessEqual(total_code_chars, 500)
+            formatted_exp = format_explore(exp)
+            self.assertIn("Impact:", formatted_exp)
+            self.assertIn("tests/test_auth.py", formatted_exp)
+
+            # 2. Search filters
+            routes = search(store, "login", kind="route", limit=100)
+            self.assertEqual(routes["count"], 1)
+            self.assertEqual(routes["results"][0]["qualified_name"], "login_handler")
+            self.assertIn("pkg/api.py:", format_search(routes))
+
+            # 3. Callers / Callees including inherited self.validate_token & disambiguation
+            cal = callees(store, "AuthEngine.authenticate", depth=1)
+            callee_names = {e["callee"] for e in cal["entries"]}
+            self.assertIn("BaseEngine.validate_token", callee_names)
+            self.assertIn("AuthEngine.issue_session", callee_names)
+            self.assertIn("BaseEngine.validate_token", format_callees(cal))
+
+            clr = callers(store, "BaseEngine.validate_token", depth=2, include_tests=True)
+            caller_names = {e["caller"] for e in clr["entries"]}
+            self.assertIn("AuthEngine.authenticate", caller_names)
+            self.assertIn("login_handler", caller_names)
+
+            clr_no_tests = callers(store, "AuthEngine.authenticate", depth=1, include_tests=False)
+            self.assertTrue(all("tests/" not in e["path"] for e in clr_no_tests["entries"]))
+
+            ambig = callers(store, "reset")
+            self.assertTrue(ambig["ambiguous"])
+            self.assertIn("Ambiguous symbol", format_callers(ambig))
+
+            disambig = callers(store, "pkg/auth.py:reset")
+            self.assertFalse(disambig["ambiguous"])
+            self.assertEqual(disambig["target"]["path"], "pkg/auth.py")
+
+            # 4. Impact on symbol and on file path discovers tests to run
+            imp_sym = impact(store, "BaseEngine.validate_token", depth=3)
+            self.assertGreaterEqual(imp_sym["risk"]["direct"], 1)
+            self.assertIn("tests/test_auth.py", imp_sym["tests_to_run"])
+            self.assertIn("Tests to run:", format_impact(imp_sym))
+
+            imp_file = impact(store, "pkg/base.py", depth=3)
+            self.assertEqual(imp_file["resolved_target"]["mode"], "file")
+            self.assertIn("tests/test_auth.py", imp_file["tests_to_run"])
+
+            # 5. Repo map (repo mode + file mode)
+            rmap = repo_map(store)
+            self.assertEqual(rmap["mode"], "directory")
+            self.assertTrue(any(ep.get("route") == "POST /login" for ep in rmap["entrypoints"]))
+            self.assertIn("Top Hubs", format_repo_map(rmap))
+
+            fmap = repo_map(store, "pkg/auth.py")
+            self.assertEqual(fmap["mode"], "file")
+            self.assertIn("pkg/api.py", fmap["imported_by"])
+            self.assertIn("File Map: pkg/auth.py", format_repo_map(fmap))
+
+            # 6. Status
+            st = status(store)
+            self.assertEqual(st["files"], 4)
+            self.assertIn("python=4", format_status(st))
+
+        # 7. FTS5 fallback path works identically when FTS5 is disabled
+        fallback_cache = self.base / "fallback_cache"
+        with CodeMapStore(self.repo, cache_dir=fallback_cache, enable_fts5=False) as fb_store:
+            self.assertFalse(fb_store.fts5_enabled)
+            fb_store.sync()
+            res = search(fb_store, "authenticate")
+            self.assertGreaterEqual(res["count"], 1)
+            self.assertEqual(res["results"][0]["qualified_name"], "AuthEngine.authenticate")
+
+    def test_ambiguous_over_five_unresolved_and_max_files_cap(self) -> None:
+        for idx in range(6):
+            self._write(f"mods/m{idx}.py", f"def common_op():\n    return {idx}\n")
+        self._write("caller.py", "def invoke():\n    return common_op()\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            cal = callees(store, "invoke", include_external=True)
+            resolved_entries = [e for e in cal["entries"] if e["resolved"]]
+            self.assertEqual(resolved_entries, [])
+            unresolved_names = {e["callee"] for e in cal["entries"] if not e["resolved"]}
+            self.assertIn("common_op", unresolved_names)
+
+        cap_cache = self.base / "cap_cache"
+        old_cap = os.environ.get("CODEMAP_MAX_FILES")
+        os.environ["CODEMAP_MAX_FILES"] = "3"
+        try:
+            with CodeMapStore(self.repo, cache_dir=cap_cache) as cap_store:
+                cap_store.sync()
+                st = status(cap_store)
+                self.assertTrue(st["truncated_files"])
+                self.assertEqual(st["files"], 3)
+                self.assertEqual(st["total_discovered_files"], 7)
+        finally:
+            if old_cap is None:
+                os.environ.pop("CODEMAP_MAX_FILES", None)
+            else:
+                os.environ["CODEMAP_MAX_FILES"] = old_cap
+
+
+class CliEndToEndTests(unittest.TestCase):
+    def test_cli_against_this_repo(self) -> None:
+        self.assertTrue(BIN_CODEMAP.exists())
+        mode = BIN_CODEMAP.stat().st_mode
+        self.assertTrue(bool(mode & stat.S_IXUSR), "bin/codemap must be executable")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "cache"
+
+            idx = run_codemap("index", "--json", cache_dir=cache_dir)
+            self.assertEqual(idx.returncode, 0, msg=idx.stderr)
+            idx_data = json.loads(idx.stdout)
+            self.assertGreaterEqual(idx_data["files"], 7)
+            self.assertEqual(idx_data["parse_warnings"], [])
+            # Ensure no __pycache__ pollution inside codemap/
+            self.assertFalse((ROOT / "codemap" / "__pycache__").exists())
+
+            # Verify extensionless install and test + codemap/*.py were indexed
+            m_install = run_codemap("outline", "install", "--json", cache_dir=cache_dir)
+            self.assertEqual(m_install.returncode, 0, msg=m_install.stderr)
+            install_data = json.loads(m_install.stdout)
+            self.assertEqual(install_data["mode"], "file")
+            self.assertEqual(install_data["language"], "python")
+            self.assertGreater(install_data["total_symbols"], 5)
+
+            m_test = run_codemap("map", "test", "--json", cache_dir=cache_dir)
+            self.assertEqual(m_test.returncode, 0, msg=m_test.stderr)
+            self.assertEqual(json.loads(m_test.stdout)["language"], "python")
+
+            srch = run_codemap("query", "parse_source", "--json", cache_dir=cache_dir)
+            self.assertEqual(srch.returncode, 0, msg=srch.stderr)
+            self.assertTrue(any(r["path"] == "codemap/parsers.py" for r in json.loads(srch.stdout)["results"]))
+
+            exp = run_codemap("explore", "incremental sync", "--max-lines", "40", cache_dir=cache_dir)
+            self.assertEqual(exp.returncode, 0, msg=exp.stderr)
+            self.assertIn("codemap/store.py", exp.stdout)
+
+            imp = run_codemap("impact", "codemap/parsers.py", "--json", cache_dir=cache_dir)
+            self.assertEqual(imp.returncode, 0, msg=imp.stderr)
+            imp_data = json.loads(imp.stdout)
+            self.assertIn("test_codemap", imp_data["tests_to_run"])
+
+            # Error handling: missing symbol returns non-zero without raw Python traceback
+            missing = run_codemap("callers", "DefinitelyDoesNotExistSymbolXYZ", cache_dir=cache_dir)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertNotIn("Traceback", missing.stderr)
+
+            bad_repo = run_codemap("--repo", "/nonexistent/codemap/path", "status", cache_dir=cache_dir)
+            self.assertNotEqual(bad_repo.returncode, 0)
+            self.assertNotIn("Traceback", bad_repo.stderr)
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "reg_repo"
+        self.repo.mkdir()
+        self.cache = self.base / "cache"
+        self.cache.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_masker_unclosed_quote_trailing_backslash_no_crash(self) -> None:
+        malformed_samples = [
+            ("typescript", 'const a = "unclosed\\'),
+            ("typescript", "const b = 'unclosed\\"),
+            ("typescript", "const c = `unclosed\\"),
+            ("typescript", "const d = `pre ${x} unclosed\\"),
+            ("typescript", "const e = /unclosed\\"),
+            ("rust", "let c = '\\"),
+        ]
+        for lang, sample in malformed_samples:
+            masked = mask_comments_and_strings(sample, lang)
+            self.assertEqual(len(masked), len(sample))
+            self.assertEqual(masked.count("\n"), sample.count("\n"))
+
+    def test_python_submodule_dotted_imports_and_decorator_start_line(self) -> None:
+        self._write("pkg/__init__.py", "def init_fn():\n    return 0\n")
+        self._write("pkg/utils.py", "def helper_u():\n    return 1\n")
+        self._write("pkg/a.py", "def alpha():\n    return 2\n")
+        self._write("pkg/b.py", "def beta():\n    return 3\n")
+        self._write(
+            "pkg/consumer.py",
+            """from . import utils
+import pkg.a
+import pkg.b
+
+@app.get("/items")
+def get_items():
+    utils.helper_u()
+    pkg.a.alpha()
+    pkg.b.beta()
+""",
+        )
+        self._write(
+            "runner.py",
+            """from pkg import utils
+
+def run_all():
+    return utils.helper_u()
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            # Decorator included in start_line so explore excerpts include @app.get
+            sym_row = store.conn.execute("SELECT start_line FROM symbols WHERE name = 'get_items'").fetchone()
+            self.assertEqual(int(sym_row["start_line"]), 5)
+
+            # Both relative `from . import utils` and absolute `from pkg import utils` resolve to pkg/utils.py
+            cal_c = callees(store, "get_items")
+            c_names = {e["callee"] for e in cal_c["entries"]}
+            self.assertEqual(c_names, {"helper_u", "alpha", "beta"})
+
+            cal_r = callees(store, "run_all")
+            self.assertEqual({e["callee"] for e in cal_r["entries"]}, {"helper_u"})
+
+    def test_fts5_camelcase_acronyms_and_exact_prefix_escaping(self) -> None:
+        self._write("my_pkg/auth.py", "class AuthEngine:\n    def parseJSON2XML(self):\n        pass\n")
+        self._write("myXpkg/auth.py", "class FakeEngine:\n    def parseJSON2XML(self):\n        pass\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            # FTS5 CamelCase query hits AuthEngine directly
+            res_camel = search(store, "AuthEngine")
+            self.assertGreaterEqual(res_camel["count"], 1)
+            self.assertEqual(res_camel["results"][0]["qualified_name"], "AuthEngine")
+
+            res_acro = search(store, "JSON")
+            self.assertGreaterEqual(res_acro["count"], 1)
+            self.assertIn("AuthEngine.parseJSON2XML", {r["qualified_name"] for r in res_acro["results"]})
+
+            from codemap.query import _tokenize_query_parts
+            raw_t, exp_t = _tokenize_query_parts("parseJSON2XML")
+            self.assertEqual(raw_t, ["parsejson2xml"])
+            self.assertIn("json", exp_t)
+            self.assertIn("xml", exp_t)
+
+            # Underscore in path prefix must not wildcard-match myXpkg
+            scoped = search(store, "parseJSON2XML", path_prefix="my_pkg")
+            self.assertEqual([r["path"] for r in scoped["results"]], ["my_pkg/auth.py"])
+
+            mapped = repo_map(store, "my_pkg")
+            self.assertEqual(mapped["total_files"], 1)
+
+            spec = callers(store, "my_pkg/auth.py:parseJSON2XML")
+            self.assertFalse(spec["ambiguous"])
+            self.assertEqual(spec["target"]["path"], "my_pkg/auth.py")
+
+    def test_go_single_import_unnamed_receiver_inline_types_and_package_resolution(self) -> None:
+        self._write("internal/db/client.go", "package db\n\ntype Client struct{}\n")
+        self._write(
+            "internal/db/conn.go",
+            """package db
+
+func OpenConn() interface{} {
+    return nil
+}
+""",
+        )
+        self._write(
+            "cmd/app.go",
+            """package main
+
+import "example.com/proj/internal/db"
+
+type Repo struct{}
+
+func (Repo) Save() (interface{}, error) {
+    db.OpenConn()
+    return nil, nil
+}
+
+func Build() struct{ ok bool } {
+    return struct{ ok bool }{ok: true}
+}
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            syms = {
+                r["qualified_name"]: r["kind"]
+                for r in store.conn.execute("SELECT qualified_name, kind FROM symbols").fetchall()
+            }
+            self.assertIn("Repo.Save", syms)
+            self.assertIn("Build", syms)
+            self.assertIn("OpenConn", syms)
+
+            # Go single-line import is parsed and resolves across all non-test .go files in internal/db
+            app_map = repo_map(store, "cmd/app.go")
+            self.assertEqual(len(app_map["imports"]), 1)
+            self.assertEqual(app_map["imports"][0]["source"], "example.com/proj/internal/db")
+            cal = callees(store, "Repo.Save")
+            self.assertEqual({e["callee"] for e in cal["entries"]}, {"OpenConn"})
+
+    def test_ts_multiline_imports_esm_js_to_ts_and_inline_return_type(self) -> None:
+        self._write(
+            "src/helper.ts",
+            """export function formatItem(id: number): { id: number; ok: boolean } {
+  return { id, ok: true };
+}
+""",
+        )
+        self._write(
+            "src/index.ts",
+            """import {
+  formatItem,
+} from "./helper.js";
+
+export function render(id: number): { id: number; ok: boolean } | null {
+  return formatItem(id);
+}
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            cal = callees(store, "render")
+            self.assertEqual({e["callee"] for e in cal["entries"]}, {"formatItem"})
+            fmap = repo_map(store, "src/index.ts")
+            self.assertEqual(fmap["imports"][0]["resolved_path"], "src/helper.ts")
+
+    def test_java_constructor_visibility_and_multiline_methods(self) -> None:
+        java_src = """public class Svc {
+    private Svc() {
+        init();
+    }
+    public void run() {
+        init();
+    }
+    private void init() {}
+}
+"""
+        parsed = parse_source(java_src, "Svc.java", "java")
+        by_qname = {s.qualified_name: s for s in parsed.symbols}
+        self.assertIn("Svc.Svc", by_qname)
+        self.assertFalse(by_qname["Svc.Svc"].is_exported)
+        self.assertTrue(by_qname["Svc.run"].is_exported)
+        self.assertFalse(by_qname["Svc.init"].is_exported)
+
+    def test_symlinks_skipped_fts_backfill_minified_excerpt_and_test_entrypoints(self) -> None:
+        outside = self.base / "outside.py"
+        outside.write_text("def leaked_secret():\n    return 42\n", encoding="utf-8")
+        self._write("app/real.py", "def main():\n    return 1\n")
+        (self.repo / "app" / "link.py").symlink_to(outside)
+
+        # Minified single-line JS function (>1000 chars on one line)
+        minified = "export function megaMinified() { const s = '" + ("x" * 1200) + "'; return s; }\n"
+        self._write("web/bundle.js", minified)
+
+        # 25 test files with main() must not crowd out app/real.py:main in repo_map
+        for i in range(25):
+            self._write(f"tests/test_case_{i:02d}.py", "def main():\n    pass\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            paths = {r["path"] for r in store.conn.execute("SELECT path FROM files").fetchall()}
+            self.assertNotIn("app/link.py", paths)
+            self.assertIn("app/real.py", paths)
+
+            rmap = repo_map(store)
+            ep_paths = [ep["path"] for ep in rmap["entrypoints"]]
+            self.assertIn("app/real.py", ep_paths)
+            self.assertTrue(all(not p.startswith("tests/") for p in ep_paths))
+
+            exp = explore(store, "megaMinified", max_symbols=1, max_lines=20, max_chars=120)
+            self.assertEqual(len(exp["excerpts"]), 1)
+            self.assertLessEqual(len(exp["excerpts"][0]["code"]), 120)
+            self.assertTrue(exp["excerpts"][0]["code"].endswith("..."))
+
+        # Simulate reopening an existing DB whose symbols_fts was cleared -> auto-backfill
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.conn.execute("DELETE FROM symbols_fts")
+            store.conn.commit()
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            fts_count = store.conn.execute("SELECT COUNT(*) FROM symbols_fts").fetchone()[0]
+            sym_count = store.conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+            self.assertEqual(fts_count, sym_count)
+            self.assertGreater(fts_count, 0)
+
+    def test_gc_wal_mtime_freshness_and_locked_db_safety(self) -> None:
+        self._write("a.py", "def alpha():\n    return 1\n")
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            db_path = store.db_path
+
+        # Backdate .db file to 60 days ago, but leave fresh -wal file -> must NOT be deleted
+        old_ts = time.time() - (60 * 86400)
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        with contextlib.closing(sqlite3.connect(str(db_path))) as c:
+            c.execute("UPDATE meta SET value = ? WHERE key = 'last_sync_ts'", (str(old_ts),))
+            c.commit()
+        os.utime(db_path, (old_ts, old_ts))
+        wal_path.write_bytes(b"fresh-wal")
+        now = time.time()
+        os.utime(wal_path, (now, now))
+
+        gc_res = gc_caches(max_age_days=30, dry_run=False, cache_dir=self.cache)
+        self.assertEqual(gc_res["removed"], [])
+        self.assertTrue(db_path.exists())
+
+        # Hold an EXCLUSIVE lock on another DB -> gc must keep/skip, never mark corrupt
+        lock_repo = self.base / "locked_repo"
+        lock_repo.mkdir()
+        (lock_repo / "x.py").write_text("def x():\n    pass\n", encoding="utf-8")
+        with CodeMapStore(lock_repo, cache_dir=self.cache) as lock_store:
+            lock_store.sync()
+            locked_db = lock_store.db_path
+
+        with contextlib.closing(sqlite3.connect(str(locked_db), isolation_level=None)) as locker:
+            try:
+                locker.execute("BEGIN EXCLUSIVE")
+                gc_locked = gc_caches(max_age_days=0, dry_run=False, cache_dir=self.cache)
+                removed_dbs = {entry["db"] for entry in gc_locked["removed"]}
+                self.assertNotIn(str(locked_db), removed_dbs)
+                self.assertTrue(locked_db.exists())
+            finally:
+                locker.execute("ROLLBACK")
+
+    def test_cli_map_dot_and_subdirectory_invocation(self) -> None:
+        init_git_repo(self.repo)
+        self._write(
+            "pkg/auth.py",
+            """def verify():
+    return True
+
+def reset():
+    return verify()
+""",
+        )
+        self._write(
+            "pkg/other.py",
+            """from pkg.auth import verify
+
+def reset():
+    return verify()
+""",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "init"], check=True)
+
+        # `codemap map .`, `search --path .`, and `explore --scope .` at repo root
+        m_dot = run_codemap("map", ".", "--json", cache_dir=self.cache, cwd=self.repo)
+        self.assertEqual(m_dot.returncode, 0, msg=m_dot.stderr)
+        self.assertEqual(json.loads(m_dot.stdout)["total_files"], 2)
+
+        s_dot = run_codemap("search", "verify", "--path", ".", "--json", cache_dir=self.cache, cwd=self.repo)
+        self.assertEqual(s_dot.returncode, 0, msg=s_dot.stderr)
+        self.assertGreaterEqual(json.loads(s_dot.stdout)["count"], 1)
+
+        e_dot = run_codemap("explore", "verify", "--scope", ".", "--json", cache_dir=self.cache, cwd=self.repo)
+        self.assertEqual(e_dot.returncode, 0, msg=e_dot.stderr)
+        self.assertGreaterEqual(len(json.loads(e_dot.stdout)["seeds"]), 1)
+
+        # Subdirectory invocation: `cd repo/pkg && codemap map auth.py` / `impact auth.py` / `callers auth.py:reset`
+        pkg_dir = self.repo / "pkg"
+        sub_map = run_codemap("map", "auth.py", "--json", cache_dir=self.cache, cwd=pkg_dir)
+        self.assertEqual(sub_map.returncode, 0, msg=sub_map.stderr)
+        sub_map_data = json.loads(sub_map.stdout)
+        self.assertEqual(sub_map_data["mode"], "file")
+        self.assertEqual(sub_map_data["path"], "pkg/auth.py")
+
+        sub_imp = run_codemap("impact", "auth.py", "--json", cache_dir=self.cache, cwd=pkg_dir)
+        self.assertEqual(sub_imp.returncode, 0, msg=sub_imp.stderr)
+        self.assertEqual(json.loads(sub_imp.stdout)["resolved_target"]["path"], "pkg/auth.py")
+
+        sub_cal = run_codemap("callees", "auth.py:reset", "--json", cache_dir=self.cache, cwd=pkg_dir)
+        self.assertEqual(sub_cal.returncode, 0, msg=sub_cal.stderr)
+        sub_cal_data = json.loads(sub_cal.stdout)
+        self.assertFalse(sub_cal_data["ambiguous"])
+        self.assertEqual(sub_cal_data["source"]["path"], "pkg/auth.py")
+
+        # Absolute path inside repo
+        abs_map = run_codemap(
+            "--repo", str(self.repo), "map", str(pkg_dir / "auth.py"), "--json", cache_dir=self.cache, cwd=self.base
+        )
+        self.assertEqual(abs_map.returncode, 0, msg=abs_map.stderr)
+        self.assertEqual(json.loads(abs_map.stdout)["path"], "pkg/auth.py")
+
+
+def _concurrent_sync_worker(repo_str: str, cache_str: str) -> int:
+    with CodeMapStore(Path(repo_str), cache_dir=Path(cache_str)) as store:
+        store.sync()
+        return int(store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+
+
+class Phase3RegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.cache = self.base / "cache"
+        self.cache.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_concurrent_sync_and_corrupt_db_rebuild(self) -> None:
+        import multiprocessing
+
+        for i in range(12):
+            self._write(f"pkg/m{i}.py", f"def fn_{i}():\n    return {i}\n")
+
+        ctx = multiprocessing.get_context("spawn")
+        with ctx.Pool(6) as pool:
+            counts = pool.starmap(
+                _concurrent_sync_worker,
+                [(str(self.repo), str(self.cache)) for _ in range(6)],
+            )
+        self.assertEqual(counts, [12] * 6)
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            db_path = store.db_path
+        db_path.write_bytes(b"not a valid sqlite database!!!")
+        with CodeMapStore(self.repo, cache_dir=self.cache) as rebuilt:
+            rebuilt.sync()
+            self.assertEqual(int(rebuilt.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]), 12)
+
+    def test_gc_safety_fresh_unrelated_and_readonly_dir(self) -> None:
+        fresh_db = self.cache / "freshrepo-0123456789abcdef.db"
+        fresh_db.write_bytes(b"")
+
+        unrelated_db = self.cache / "other_tool.db"
+        with contextlib.closing(sqlite3.connect(str(unrelated_db))) as c:
+            c.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+            c.commit()
+        old_ts = time.time() - (60 * 86400)
+        os.utime(unrelated_db, (old_ts, old_ts))
+
+        res = gc_caches(max_age_days=30, dry_run=False, cache_dir=self.cache)
+        self.assertEqual(res["removed"], [])
+        self.assertTrue(fresh_db.exists())
+        self.assertTrue(unrelated_db.exists())
+
+        ro_dir = self.base / "ro_cache"
+        ro_dir.mkdir()
+        ro_repo = self.base / "ro_repo"
+        ro_repo.mkdir()
+        (ro_repo / "a.py").write_text("def a():\n    pass\n", encoding="utf-8")
+        with CodeMapStore(ro_repo, cache_dir=ro_dir) as st_ro:
+            st_ro.sync()
+            ro_db = st_ro.db_path
+        os.utime(ro_db, (old_ts, old_ts))
+        os.chmod(ro_dir, 0o555)
+        try:
+            res_ro = gc_caches(max_age_days=0, dry_run=False, cache_dir=ro_dir)
+            self.assertEqual(res_ro["removed"], [])
+            self.assertTrue(ro_db.exists())
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    def test_symlinked_parent_escape_same_tick_unreadable_and_bom(self) -> None:
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "secret.py").write_text("def leaked():\n    pass\n", encoding="utf-8")
+
+        init_git_repo(self.repo)
+        sub = self.repo / "sub"
+        sub.mkdir()
+        (sub / "secret.py").write_text("def safe():\n    pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True, capture_output=True)
+        import shutil
+        shutil.rmtree(sub)
+        os.symlink(outside, sub)
+
+        self._write("bom.py", "\ufeffdef bom_fn():\n    return 1\n")
+        self._write("bom_script", "\ufeff#!/usr/bin/env python3\ndef script_fn():\n    return 2\n")
+        victim = self._write("victim.py", "def aaa():\n    return 1\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            paths = {r["path"] for r in store.conn.execute("SELECT path FROM files").fetchall()}
+            self.assertNotIn("sub/secret.py", paths)
+            self.assertIn("bom.py", paths)
+            self.assertIn("bom_script", paths)
+            self.assertIn("victim.py", paths)
+
+            # Same-tick same-size edit detected via racy-clean window
+            victim.write_text("def bbb():\n    return 1\n", encoding="utf-8")
+            store.sync()
+            syms = {r["name"] for r in store.conn.execute("SELECT name FROM symbols").fetchall()}
+            self.assertIn("bbb", syms)
+            self.assertNotIn("aaa", syms)
+            self.assertIn("bom_fn", syms)
+            self.assertIn("script_fn", syms)
+
+            # Unreadable previously indexed file removes stale row
+            os.chmod(victim, 0o000)
+            try:
+                store.sync(full=True)
+                paths_after = {r["path"] for r in store.conn.execute("SELECT path FROM files").fetchall()}
+                if os.geteuid() != 0:
+                    self.assertNotIn("victim.py", paths_after)
+            finally:
+                os.chmod(victim, 0o644)
+
+    def test_call_extraction_linear_performance_and_parser_regressions(self) -> None:
+        # 2000-segment dotted chain without trailing `(` must not backtrack quadratically
+        chain = ".".join(["ab"] * 2000)
+        t0 = time.monotonic()
+        parse_source(f"const x = {chain};\nexport function ok() {{ return 1; }}\n", "perf.ts", "typescript")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.25)
+
+        # TSX quotes in text must not wipe subsequent exports
+        tsx = 'export function A() { return <div>5" tall and Don\'t {doThing()}</div>; }\nexport function real() { return 1; }\n'
+        tsx_parsed = parse_source(tsx, "a.tsx", "typescript")
+        self.assertIn("real", {s.name for s in tsx_parsed.symbols})
+        self.assertIn("doThing", {e.target_name for e in tsx_parsed.edges})
+
+        # JS regex after comment, +, if (x), export default, and property division
+        js = (
+            'return /* note */ /"/;\n'
+            'const r = a + /["\'`]/;\n'
+            'if (x) /["\'`]/.test(s);\n'
+            'export default /["\'`]/;\n'
+            "const y = obj.in / 2; foo(); obj.of / 3;\n"
+            "export function realJs() { return 1; }\n"
+        )
+        js_parsed = parse_source(js, "a.js", "javascript")
+        self.assertIn("realJs", {s.name for s in js_parsed.symbols})
+        self.assertIn("foo", {e.target_name for e in js_parsed.edges})
+
+        # Java escaped triple quote
+        java = 'class C { String s = """hello \\""" world"""; void real() {} }\n'
+        java_parsed = parse_source(java, "C.java", "java")
+        self.assertIn("C.real", {s.qualified_name for s in java_parsed.symbols})
+
+        # Rust raw C-string, Type::new(), nested use
+        rs = (
+            'use crate::{a::{B, C}, d::E};\n'
+            'fn fake_guard() { let _ = cr#"say "fn fake() {}" "#; }\n'
+            "fn build() { let _ = MyType::new(); }\n"
+        )
+        rs_parsed = parse_source(rs, "lib.rs", "rust")
+        rs_syms = {s.name for s in rs_parsed.symbols}
+        self.assertNotIn("fake", rs_syms)
+        self.assertIn("build", rs_syms)
+        self.assertIn("new", {e.target_name for e in rs_parsed.edges})
+        self.assertEqual({i.imported_name for i in rs_parsed.imports}, {"B", "C", "E"})
+
+        # TS typed function followed by trailing `;`
+        ts = "export function foo(): void { work(); };\nexport class A { bar(): void { work(); }; }\n"
+        ts_parsed = parse_source(ts, "t.ts", "typescript")
+        self.assertIn("foo", {s.name for s in ts_parsed.symbols})
+        self.assertIn("A.bar", {s.qualified_name for s in ts_parsed.symbols})
+
+        # Go return type ending in _struct
+        go = "package p\nfunc Bar() foo_struct { return foo_struct{} }\n"
+        go_parsed = parse_source(go, "p.go", "go")
+        self.assertIn("Bar", {s.name for s in go_parsed.symbols})
+
+        # Kotlin abstract interface methods don't swallow following impl
+        kt = "interface Repo {\n  fun findById(id: String): String\n  fun save(x: String)\n}\nclass Impl {\n  fun run() {}\n}\n"
+        kt_parsed = parse_source(kt, "Repo.kt", "kotlin")
+        by_qname = {s.qualified_name: s for s in kt_parsed.symbols}
+        self.assertEqual(by_qname["Repo.findById"].end_line, 2)
+        self.assertIn("Impl.run", by_qname)
+
+        # Python @property + setter, Generic[T], @cache.get("k"), chained a().b(), nested helper not exported
+        py = (
+            "class Box(Generic[T]):\n"
+            "    @property\n"
+            "    def val(self):\n"
+            "        return self.a()\n"
+            "    @val.setter\n"
+            "    def val(self, v):\n"
+            "        self.b()\n"
+            "    def a(self): return 1\n"
+            "    def b(self): return 2\n"
+            '@cache.get("k")\n'
+            "def cached():\n"
+            "    def inner():\n"
+            "        return client.session().get()\n"
+            "    return inner()\n"
+        )
+        py_parsed = parse_source(py, "p.py", "python")
+        py_syms = {s.qualified_name: s for s in py_parsed.symbols}
+        self.assertIn(("inherits", "Generic"), {(e.kind, e.target_name) for e in py_parsed.edges})
+        self.assertNotEqual(py_syms["cached"].kind, "route")
+        self.assertFalse(py_syms["cached.inner"].is_exported)
+        inner_get_edges = [e for e in py_parsed.edges if e.target_name == "get" and e.source_qualified_name == "cached.inner"]
+        self.assertTrue(inner_get_edges and all(e.receiver == "<expr>" for e in inner_get_edges))
+
+        # C++ enum class & Ruby def self.foo
+        cpp_parsed = parse_source("enum class Color { Red };\nvoid Foo::bar() {}\n", "x.cpp", "cpp")
+        self.assertIn("Color", {s.name for s in cpp_parsed.symbols})
+        self.assertIn("Foo::bar", {s.qualified_name for s in cpp_parsed.symbols})
+        rb_parsed = parse_source("class Svc\n  def self.build\n  end\nend\n", "x.rb", "ruby")
+        self.assertIn("build", {s.name for s in rb_parsed.symbols})
+
+    def test_import_resolution_and_is_test_path_regressions(self) -> None:
+        from codemap.store import is_test_path
+
+        self.assertFalse(is_test_path("pkg/ab_testing.py"))
+        self.assertFalse(is_test_path("src/user_specification.ts"))
+        self.assertTrue(is_test_path("pkg/auth_test.py"))
+        self.assertTrue(is_test_path("src/user.spec.ts"))
+
+        self._write("target.py", "def t(): pass\n")
+        self._write("a/b/x.py", "from ....target import t\n")
+        self._write("auth/auth.go", "package auth\nfunc Check() {}\n")
+        self._write("app/main.go", 'package main\nimport "github.com/other/ext/auth"\nfunc main() { auth.Check() }\n')
+        self._write("com/acme/List.java", "package com.acme;\npublic class List {}\n")
+        self._write("com/acme/App.java", "package com.acme;\nimport java.util.List;\npublic class App {}\n")
+        self._write("src/top.rs", "pub fn hi() {}\n")
+        self._write("src/a/b/m.rs", "use super::super::top::hi;\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            rows = store.conn.execute(
+                "SELECT f.path, i.source, i.resolved_file_id FROM imports i JOIN files f ON f.id = i.file_id"
+            ).fetchall()
+            resolved = {(r["path"], r["source"]): r["resolved_file_id"] for r in rows}
+            self.assertIsNone(resolved[("a/b/x.py", "target")])
+            self.assertIsNone(resolved[("app/main.go", "github.com/other/ext/auth")])
+            self.assertIsNone(resolved[("com/acme/App.java", "java.util.List")])
+            self.assertIsNotNone(resolved[("src/a/b/m.rs", "super::super::top")])
+
+    def test_query_and_cli_regressions(self) -> None:
+        # impact module-level caller & mixed depth relaxation
+        self._write("imp/seed.py", "def target():\n    return 1\n")
+        self._write("imp/caller1.py", "from imp.seed import target\ndef helper_d1():\n    return target()\n")
+        self._write("imp/file_a.py", "from imp.seed import target\nfrom imp.caller1 import helper_d1\ndef call_d2():\n    return helper_d1()\n")
+        self._write("imp/depth2_imp.py", "from imp.file_a import call_d2\n")
+        self._write("imp/depth3_imp.py", "import imp.depth2_imp\n")
+        self._write("imp/entry.py", "from imp.seed import target\ntarget()\n")
+
+        # explore cross-file duplicate qnames
+        self._write("dup/one.py", "def verify():\n    return 1\ndef reset():\n    return verify()\n")
+        self._write("dup/two.py", "def verify():\n    return 2\ndef reset():\n    return verify()\n")
+
+        # camelCase expansion under OR saturation & test demotion with "latest"
+        self._write("camel/hit.py", "def foo_bar():\n    return 1\n")
+        for i in range(20):
+            self._write(f"noise/b{i}.py", f"def baz_{i}():\n    return {i}\n")
+        self._write("src/latest.py", "def get_latest():\n    return 1\n")
+        for i in range(5):
+            self._write(f"tests/test_latest_{i}.py", f"def test_get_latest_{i}():\n    return {i}\n")
+
+        # search ranking rare term (symbol is common across many defs; disambiguation is rare)
+        self._write(
+            "rank/common.py",
+            "class ParsedSymbol:\n    pass\n"
+            "def _search_ranked_symbols(symbol):\n    return symbol\n"
+            "def _load_symbol(symbol):\n    return symbol\n"
+            "def _dump_symbol(symbol):\n    return symbol\n"
+            "def _norm_symbol(symbol):\n    return symbol\n"
+            "def _check_symbol(symbol):\n    return symbol\n",
+        )
+        self._write("rank/rare.py", "def _format_disambiguation(spec):\n    return spec\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+
+            imp_sym = impact(store, "imp/seed.py:target", depth=3)
+            kinds = {(i["path"], i["kind"]) for i in imp_sym["impacted"]}
+            self.assertIn(("imp/entry.py", "module"), kinds)
+
+            imp_file = impact(store, "imp/seed.py", depth=3)
+            imp_paths = {i["path"] for i in imp_file["impacted"]}
+            self.assertIn("imp/depth3_imp.py", imp_paths)
+
+            exp_dup = explore(store, "reset", include_code=False)
+            self.assertEqual(len([e for e in exp_dup["edges"] if e["kind"] == "calls" and e["from"] == "reset"]), 2)
+
+            exp_cut = explore(store, "verify", max_symbols=2, max_lines=1, max_chars=40)
+            self.assertIn("truncated", format_explore(exp_cut).lower())
+
+            camel_res = search(store, "fooBar baz", limit=5)
+            self.assertTrue(any(r["qualified_name"] == "foo_bar" for r in camel_res["results"]))
+
+            latest_res = search(store, "latest", limit=6)
+            self.assertEqual(latest_res["results"][0]["qualified_name"], "get_latest")
+
+            rare_res = search(store, "symbol disambiguation", limit=5)
+            self.assertEqual(rare_res["results"][0]["qualified_name"], "_format_disambiguation")
+
+            dots_res = search(store, "...", limit=5)
+            self.assertEqual(dots_res["results"], [])
+
+            # callers truncation & (none) caveat
+            cal_none = callers(store, "get_latest")
+            self.assertIn("static graph can miss", format_callers(cal_none))
+            cal_trunc = callers(store, "imp/seed.py:target", limit=1)
+            self.assertTrue(cal_trunc["truncated"])
+            self.assertIn("truncated", format_callers(cal_trunc))
+
+        # CLI checks: ambiguous exits 1 with stderr text; gc rejects --repo
+        r_amb = run_codemap("--repo", str(self.repo), "callers", "verify", cache_dir=self.cache)
+        self.assertEqual(r_amb.returncode, 1)
+        self.assertIn("Ambiguous symbol", r_amb.stderr)
+
+        r_gc = run_codemap("gc", "--repo", str(self.repo), cache_dir=self.cache)
+        self.assertEqual(r_gc.returncode, 2)
+
+
+class Wave1RegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "wave1_repo"
+        self.repo.mkdir()
+        self.cache = self.base / "cache"
+        self.cache.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_corrupt_db_recovery_zero_resource_warnings(self) -> None:
+        self._write("a.py", "def ok():\n    return 1\n")
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            db_path = store.db_path
+
+        db_path.write_bytes(b"corrupted-not-sqlite-header-data")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with CodeMapStore(self.repo, cache_dir=self.cache) as recovered:
+                recovered.sync()
+                self.assertEqual(int(recovered.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]), 1)
+            gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
+
+    def test_ts_tsx_rust_kotlin_parser_wave1_fixes(self) -> None:
+        # TS Promise<{ id: string; name: string }> preserves full function body span and call attribution
+        ts_promise = """export async function loadUser(id: string): Promise<{ id: string; name: string }> {
+  const rec = fetchRow(id);
+  return formatRec(rec);
+}
+"""
+        parsed_p = parse_source(ts_promise, "src/users.ts", "typescript")
+        by_name = {s.name: s for s in parsed_p.symbols}
+        self.assertIn("loadUser", by_name)
+        self.assertEqual(by_name["loadUser"].start_line, 1)
+        self.assertEqual(by_name["loadUser"].end_line, 4)
+        called = {(e.source_qualified_name, e.target_name) for e in parsed_p.edges if e.kind == "calls"}
+        self.assertIn(("loadUser", "fetchRow"), called)
+        self.assertIn(("loadUser", "formatRec"), called)
+
+        # TSX self-closing <Icon /> without semicolons & generic arrow <T,>(name = "world") =>
+        tsx_src = """export const Badge = () => {
+  return <Icon />
+}
+export const greet = <T,>(name = "world") => {
+  return makeLabel(name)
+}
+export function afterJsx() {
+  return 1
+}
+"""
+        parsed_tsx = parse_source(tsx_src, "src/Badge.tsx", "typescript")
+        tsx_names = {s.name for s in parsed_tsx.symbols}
+        self.assertTrue({"Badge", "greet", "afterJsx"}.issubset(tsx_names))
+        self.assertIn(("greet", "makeLabel"), {(e.source_qualified_name, e.target_name) for e in parsed_tsx.edges})
+
+        # TS generic arrow export const identity = <T>(x: T): T => x; & nested-paren arrow
+        ts_arrows = """export const identity = <T>(x: T): T => x;
+export const runWith = (cb: (x: number) => void) => {
+  cb(1);
+};
+"""
+        parsed_a = parse_source(ts_arrows, "src/arrows.ts", "typescript")
+        arrow_names = {s.name for s in parsed_a.symbols}
+        self.assertIn("identity", arrow_names)
+        self.assertIn("runWith", arrow_names)
+        self.assertIn(("runWith", "cb"), {(e.source_qualified_name, e.target_name) for e in parsed_a.edges})
+
+        # Multi-param generic implements Map<string, number>, Iterable<string>
+        ts_impl = """export class Store implements Map<string, number>, Iterable<string> {
+  size = 0;
+}
+"""
+        parsed_impl = parse_source(ts_impl, "src/store.ts", "typescript")
+        impl_targets = {e.target_name for e in parsed_impl.edges if e.kind == "implements"}
+        self.assertIn("Map", impl_targets)
+        self.assertIn("Iterable", impl_targets)
+
+        # Rust multiline "..." string doesn't inject fake symbol
+        rs_src = '''pub fn real_rs() {
+    let s = "line1
+pub fn fake_inside_string() {}
+line3";
+    println!("{}", s);
+}
+'''
+        parsed_rs = parse_source(rs_src, "src/lib.rs", "rust")
+        rs_names = {s.name for s in parsed_rs.symbols}
+        self.assertIn("real_rs", rs_names)
+        self.assertNotIn("fake_inside_string", rs_names)
+
+        # Kotlin raw """C:\dir\""" preserves following fun
+        kt_src = '''val path = """C:\\dir\\"""
+fun afterRaw(): Int {
+    return 42
+}
+'''
+        parsed_kt = parse_source(kt_src, "src/Paths.kt", "kotlin")
+        self.assertIn("afterRaw", {s.name for s in parsed_kt.symbols})
+
+    def test_gitignore_malformed_and_directory_allowlist(self) -> None:
+        self._write(".gitignore", "foo[]bar\n[z-a]\n*\n!*/\n!*.py\n")
+        self._write("src/keep.py", "def keep_fn():\n    return 1\n")
+        self._write("src/secret.txt", "secret\n")
+        self._write("src/secret.js", "export function hiddenJs() { return 1; }\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            paths = {r["path"] for r in store.conn.execute("SELECT path FROM files").fetchall()}
+            self.assertIn("src/keep.py", paths)
+            self.assertNotIn("src/secret.txt", paths)
+            self.assertNotIn("src/secret.js", paths)
+
+    def test_cross_language_heuristic_isolation(self) -> None:
+        self._write("backend.py", "def compute_unique_metric(x):\n    return x * 2\n")
+        self._write("frontend.ts", "export function render() {\n  return compute_unique_metric(5);\n}\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            cal = callees(store, "render", include_external=True)
+            resolved = [e for e in cal["entries"] if e["resolved"]]
+            self.assertEqual(resolved, [])
+            unresolved = [e for e in cal["entries"] if not e["resolved"]]
+            self.assertTrue(any(e["callee"] == "compute_unique_metric" for e in unresolved))
+
+    def test_cpp_double_colon_and_windows_drive_spec(self) -> None:
+        self.assertEqual(split_symbol_spec(r"C:\repo\a.py"), (None, r"C:\repo\a.py"))
+        self.assertEqual(split_symbol_spec(r"C:\repo\a.py:Foo.bar"), (r"C:\repo\a.py", "Foo.bar"))
+        self.assertEqual(split_symbol_spec("Foo::bar"), (None, "Foo::bar"))
+        self.assertEqual(split_symbol_spec("dir/x.cpp:Foo::bar"), ("dir/x.cpp", "Foo::bar"))
+
+        self._write(
+            "dir/x.cpp",
+            """void Foo::helper() {}
+void Foo::bar() {
+    helper();
+}
+void main_entry() {
+    bar();
+}
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            cal = callees(store, "Foo::bar")
+            self.assertTrue(cal["found"])
+            self.assertFalse(cal["ambiguous"])
+            self.assertEqual(cal["source"]["qualified_name"], "Foo::bar")
+
+            clr = callers(store, "dir/x.cpp:Foo::bar")
+            self.assertTrue(clr["found"])
+            self.assertFalse(clr["ambiguous"])
+            self.assertEqual(clr["target"]["qualified_name"], "Foo::bar")
+            self.assertEqual(clr["target"]["path"], "dir/x.cpp")
+
+            imp = impact(store, "dir/x.cpp:Foo::bar")
+            self.assertTrue(imp["found"])
+            self.assertFalse(imp["ambiguous"])
+            self.assertEqual(imp["resolved_target"]["qualified_name"], "Foo::bar")
+            self.assertEqual(imp["resolved_target"]["path"], "dir/x.cpp")
+
+    def test_qname_lower_index_and_fts5_search_tokens_acronym(self) -> None:
+        self._write("src/parser.py", "def parseJSON2XML(raw):\n    return raw\n")
+        for i in range(40):
+            self._write(f"src/helpers/h{i:02d}.py", f"def json_helper_{i:02d}(x):\n    return x\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            idx_names = {
+                r["name"]
+                for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            self.assertIn("idx_symbols_qname_lower", idx_names)
+
+            res = search(store, "JSON", limit=50)
+            qnames = {r["qualified_name"] for r in res["results"]}
+            self.assertIn("parseJSON2XML", qnames)
+
+    def test_impact_self_calls_and_barrel_importers_consistency(self) -> None:
+        # File-mode self-call must not leave risk.direct > 0 while Impacted is (none)
+        self._write(
+            "src/solo.py",
+            """def inner():
+    return 1
+
+def outer():
+    return inner()
+""",
+        )
+        # Symbol-mode barrel importer that imports a different symbol
+        self._write(
+            "src/mod.py",
+            """def target_fn():
+    return 1
+
+def other_fn():
+    return 2
+""",
+        )
+        self._write(
+            "src/barrel.py",
+            """from src.mod import other_fn
+
+def use_other():
+    return other_fn()
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            imp_file = impact(store, "src/solo.py", depth=2)
+            self.assertEqual(imp_file["impacted"], [])
+            self.assertEqual(imp_file["risk"]["direct"], 0)
+            self.assertIn("Impacted: (none", format_impact(imp_file))
+
+            imp_sym = impact(store, "src/mod.py:target_fn", depth=2)
+            self.assertEqual(imp_sym["impacted"], [])
+            self.assertEqual(imp_sym["risk"]["direct"], 0)
+            self.assertIn("Impacted: (none", format_impact(imp_sym))
+
+    def test_cli_wave1_flags_json_errors_gc_sidecars_and_explore_dedup(self) -> None:
+        self._write(
+            "src/service.py",
+            """class PaymentService:
+    def charge_card(self, amount: int) -> int:
+        return amount + 1
+""",
+        )
+
+        # index --json emits "command": "index"
+        idx = run_codemap("--repo", str(self.repo), "index", "--json", cache_dir=self.cache)
+        self.assertEqual(idx.returncode, 0, msg=idx.stderr)
+        idx_data = json.loads(idx.stdout)
+        self.assertEqual(idx_data["command"], "index")
+
+        # gc --max-age-days -1 exits 2
+        bad_gc = run_codemap("gc", "--max-age-days", "-1", cache_dir=self.cache)
+        self.assertEqual(bad_gc.returncode, 2)
+
+        # status --no-sync --reindex exits 2, and with --json emits valid JSON on stdout
+        bad_st = run_codemap("--repo", str(self.repo), "status", "--no-sync", "--reindex", cache_dir=self.cache)
+        self.assertEqual(bad_st.returncode, 2)
+
+        bad_st_json = run_codemap(
+            "--repo", str(self.repo), "status", "--no-sync", "--reindex", "--json", cache_dir=self.cache
+        )
+        self.assertEqual(bad_st_json.returncode, 2)
+        err_obj = json.loads(bad_st_json.stdout)
+        self.assertIn("error", err_obj)
+
+        # gc_caches(dry_run=True) leaves no -wal / -shm sidecars
+        sidecar_cache = self.base / "sidecar_cache"
+        sidecar_cache.mkdir()
+        with CodeMapStore(self.repo, cache_dir=sidecar_cache) as st:
+            st.sync()
+        # Clean any sidecars from closing, then verify dry_run does not recreate them
+        for p in list(sidecar_cache.glob("*-wal")) + list(sidecar_cache.glob("*-shm")):
+            p.unlink()
+        gc_caches(max_age_days=30, dry_run=True, cache_dir=sidecar_cache)
+        self.assertEqual(list(sidecar_cache.glob("*-wal")), [])
+        self.assertEqual(list(sidecar_cache.glob("*-shm")), [])
+
+        # explore deduplicates overlapping parent/child excerpts
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            exp = explore(store, "PaymentService", max_symbols=4, max_lines=100, max_chars=5000)
+            seed_qnames = {s["qualified_name"] for s in exp["seeds"]}
+            self.assertIn("PaymentService", seed_qnames)
+            self.assertIn("PaymentService.charge_card", seed_qnames)
+            svc_excerpts = [ex for ex in exp["excerpts"] if ex["path"] == "src/service.py"]
+            self.assertEqual(len(svc_excerpts), 1)
+
+
+class GraphTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / "graph_repo"
+        self.repo.mkdir()
+        self.cache = self.base / "cache"
+        self.cache.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_deps_graph_scopes_weights_collapse_tests_and_external(self) -> None:
+        self._write("pkg/a.py", "def f1():\n    return 1\n\ndef f2():\n    return 2\n")
+        self._write(
+            "pkg/b.py",
+            "import json\nfrom pkg.a import f1\nfrom pkg.a import f2\n\ndef use():\n    return f1() + f2()\n",
+        )
+        self._write("app/main.py", "from pkg.b import use\n\ndef main():\n    return use()\n")
+        self._write("tests/test_b.py", "from pkg.b import use\n\ndef test_use():\n    assert use() == 3\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+
+            # Repo-wide deps + weighted edge (2 imports from pkg/b.py -> pkg/a.py)
+            g_repo = build_graph(store, mode="deps")
+            self.assertTrue(g_repo["found"])
+            self.assertEqual(g_repo["mode"], "deps")
+            node_labels = {n["label"] for n in g_repo["nodes"]}
+            self.assertEqual(node_labels, {"pkg/a.py", "pkg/b.py", "app/main.py", "tests/test_b.py"})
+            by_id = {n["id"]: n["label"] for n in g_repo["nodes"]}
+            ba_edges = [e for e in g_repo["edges"] if by_id[e["source"]] == "pkg/b.py" and by_id[e["target"]] == "pkg/a.py"]
+            self.assertEqual(len(ba_edges), 1)
+            self.assertEqual(ba_edges[0]["weight"], 2)
+            self.assertEqual(ba_edges[0]["label"], "imports x2")
+
+            # --no-tests
+            g_notests = build_graph(store, mode="deps", include_tests=False)
+            self.assertNotIn("tests/test_b.py", {n["label"] for n in g_notests["nodes"]})
+
+            # Directory scope
+            g_dir = build_graph(store, target="pkg", mode="deps", direction="out", include_tests=False)
+            self.assertEqual({n["label"] for n in g_dir["nodes"]}, {"pkg/a.py", "pkg/b.py"})
+
+            # Single file scope + --external
+            g_file = build_graph(store, target="pkg/b.py", mode="deps", direction="out", include_external=True)
+            file_labels = {n["label"] for n in g_file["nodes"]}
+            self.assertIn("pkg/b.py", file_labels)
+            self.assertIn("pkg/a.py", file_labels)
+            self.assertIn("json", file_labels)
+            ext_nodes = [n for n in g_file["nodes"] if n["is_external"]]
+            self.assertTrue(any(n["label"] == "json" for n in ext_nodes))
+
+            # --collapse-dir 1
+            g_col1 = build_graph(store, mode="deps", collapse_dir=1, include_tests=False)
+            self.assertEqual(g_col1["collapsed_dir_depth"], 1)
+            col_labels = {n["label"] for n in g_col1["nodes"]}
+            self.assertEqual(col_labels, {"pkg/", "app/"})
+
+            # Auto-collapse when files > max_nodes vs --collapse-dir 0 disabling auto-collapse
+            g_auto_col = build_graph(store, mode="deps", max_nodes=3)
+            self.assertIsNotNone(g_auto_col["collapsed_dir_depth"])
+            g_no_col = build_graph(store, mode="deps", max_nodes=3, collapse_dir=0)
+            self.assertIsNone(g_no_col["collapsed_dir_depth"])
+            self.assertTrue(g_no_col["truncated"])
+            self.assertEqual(g_no_col["stats"]["omitted_nodes"], 1)
+
+    def test_calls_graph_directions_module_heuristics_and_extra_candidates(self) -> None:
+        self._write("src/leaf.py", "def leaf_fn():\n    return 1\n")
+        self._write("src/mid.py", "from src.leaf import leaf_fn\n\ndef mid_fn():\n    return leaf_fn()\n")
+        self._write("src/top.py", "from src.mid import mid_fn\n\ndef top_fn():\n    return mid_fn()\n\nmid_fn()\n")
+        # Heuristic call without import (unique name -> confidence 0.55)
+        self._write("src/heur_target.py", "def unique_heur_fn():\n    return 9\n")
+        self._write("src/heur_caller.py", "def call_heur():\n    return unique_heur_fn()\n")
+        # Multi-candidate ambiguous call (2 definitions -> is_extra_candidate = 1 on second)
+        self._write("src/dup1.py", "def shared_op():\n    return 1\n")
+        self._write("src/dup2.py", "def shared_op():\n    return 2\n")
+        self._write("src/dup_caller.py", "def call_dup():\n    return shared_op()\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+
+            # Both directions + <module:src/top.py>
+            g_both = build_graph(store, target="mid_fn", mode="calls", direction="both", depth=1)
+            labels_both = {n["label"] for n in g_both["nodes"]}
+            self.assertIn("mid_fn", labels_both)
+            self.assertIn("leaf_fn", labels_both)
+            self.assertIn("top_fn", labels_both)
+            self.assertIn("<module:src/top.py>", labels_both)
+
+            # In only
+            g_in = build_graph(store, target="mid_fn", mode="calls", direction="in", depth=1)
+            labels_in = {n["label"] for n in g_in["nodes"]}
+            self.assertIn("top_fn", labels_in)
+            self.assertNotIn("leaf_fn", labels_in)
+
+            # Out only
+            g_out = build_graph(store, target="mid_fn", mode="calls", direction="out", depth=1)
+            labels_out = {n["label"] for n in g_out["nodes"]}
+            self.assertIn("leaf_fn", labels_out)
+            self.assertNotIn("top_fn", labels_out)
+
+            # Heuristic edge marked dashed / ~ and dropped by min_confidence=0.8
+            g_heur = build_graph(store, target="call_heur", mode="calls", direction="out", depth=1)
+            self.assertEqual(len(g_heur["edges"]), 1)
+            self.assertTrue(g_heur["edges"][0]["heuristic"])
+            mmd = format_graph(g_heur, fmt="mermaid")
+            self.assertIn("-.->", mmd)
+            self.assertIn("~calls", mmd)
+            txt = format_graph(g_heur, fmt="text")
+            self.assertIn("-.->", txt)
+            self.assertIn("~calls", txt)
+            dot = format_graph(g_heur, fmt="dot")
+            self.assertIn("style=dashed", dot)
+
+            g_strict = build_graph(store, target="call_heur", mode="calls", direction="out", depth=1, min_confidence=0.8)
+            self.assertEqual(g_strict["edges"], [])
+
+            # is_extra_candidate = 1 excluded: only 1 outgoing edge from call_dup
+            extra_count = store.conn.execute("SELECT COUNT(*) FROM edges WHERE is_extra_candidate = 1").fetchone()[0]
+            self.assertGreaterEqual(extra_count, 1)
+            g_dup = build_graph(store, target="call_dup", mode="calls", direction="out", depth=1)
+            self.assertEqual(len(g_dup["edges"]), 1)
+
+    def test_impact_and_hierarchy_graphs(self) -> None:
+        self._write(
+            "pkg/base.py",
+            """class Base:
+    def work(self):
+        return 1
+""",
+        )
+        self._write(
+            "pkg/child.py",
+            """from pkg.base import Base
+
+class Child(Base):
+    def run(self):
+        return self.work()
+""",
+        )
+        self._write(
+            "pkg/consumer.py",
+            """from pkg.child import Child
+
+def go():
+    c = Child()
+    return c.run()
+""",
+        )
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+
+            # Impact symbol mode
+            g_imp_sym = build_graph(store, target="Base.work", mode="impact", depth=3)
+            self.assertEqual(g_imp_sym["direction"], "in")
+            sym_labels = {n["label"] for n in g_imp_sym["nodes"]}
+            self.assertIn("Base.work", sym_labels)
+            self.assertIn("Child.run", sym_labels)
+            self.assertIn("go", sym_labels)
+            edge_kinds = {e["kind"] for e in g_imp_sym["edges"]}
+            self.assertIn("calls", edge_kinds)
+            self.assertIn("imports", edge_kinds)
+
+            # Impact file mode
+            g_imp_file = build_graph(store, target="pkg/base.py", mode="impact", depth=3)
+            file_labels = {n["label"] for n in g_imp_file["nodes"]}
+            self.assertIn("pkg/base.py", file_labels)
+            self.assertIn("pkg/child.py", file_labels)
+            self.assertIn("pkg/consumer.py", file_labels)
+
+            # Hierarchy mode (inherits/implements only)
+            g_hier = build_graph(store, mode="hierarchy")
+            self.assertEqual({e["kind"] for e in g_hier["edges"]}, {"inherits"})
+            self.assertEqual({n["label"] for n in g_hier["nodes"]}, {"Child", "Base"})
+
+    def test_auto_mode_and_cli_missing_ambiguous_errors(self) -> None:
+        self._write("a.py", "def dup():\n    return 1\n\ndef solo():\n    return dup()\n")
+        self._write("b.py", "from a import solo\n\ndef dup():\n    return solo()\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            self.assertEqual(build_graph(store, target=None, mode="auto")["mode"], "deps")
+            self.assertEqual(build_graph(store, target="a.py", mode="auto")["mode"], "deps")
+            self.assertEqual(build_graph(store, target="solo", mode="auto")["mode"], "calls")
+
+        # Missing target: exit 1, concise stderr even with --format html
+        miss_html = run_codemap(
+            "--repo", str(self.repo), "graph", "DoesNotExistSym", "--format", "html", cache_dir=self.cache
+        )
+        self.assertEqual(miss_html.returncode, 1)
+        self.assertEqual(miss_html.stdout.strip(), "")
+        self.assertIn("Target not found", miss_html.stderr)
+        self.assertNotIn("<!DOCTYPE html>", miss_html.stderr)
+        self.assertLess(len(miss_html.stderr), 300)
+
+        # Missing target with --json: exit 1, valid JSON on stdout
+        miss_json = run_codemap(
+            "--repo", str(self.repo), "graph", "DoesNotExistSym", "--json", cache_dir=self.cache
+        )
+        self.assertEqual(miss_json.returncode, 1)
+        miss_data = json.loads(miss_json.stdout)
+        self.assertFalse(miss_data["found"])
+
+        # Ambiguous target: exit 1, disambiguation on stderr
+        amb = run_codemap("--repo", str(self.repo), "graph", "dup", "--format", "html", cache_dir=self.cache)
+        self.assertEqual(amb.returncode, 1)
+        self.assertIn("Ambiguous symbol", amb.stderr)
+        self.assertNotIn("<!DOCTYPE html>", amb.stderr)
+
+    def test_tarjan_cycles_2node_3node_and_self_loop(self) -> None:
+        # 2-node cycle: c1 <-> c2
+        self._write("c1.py", "from c2 import b_fn\n\ndef a_fn():\n    return b_fn()\n")
+        self._write("c2.py", "from c1 import a_fn\n\ndef b_fn():\n    return a_fn()\n")
+        # 3-node cycle: t1 -> t2 -> t3 -> t1
+        self._write("t1.py", "from t2 import f2\n\ndef f1():\n    return f2()\n")
+        self._write("t2.py", "from t3 import f3\n\ndef f2():\n    return f3()\n")
+        self._write("t3.py", "from t1 import f1\n\ndef f3():\n    return f1()\n")
+        # Self-loop: rec -> rec
+        self._write("rec.py", "def rec(n):\n    return rec(n - 1) if n > 0 else 0\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+
+            g2 = build_graph(store, target="a_fn", mode="calls", depth=3)
+            self.assertEqual(g2["stats"]["cycle_count"], 1)
+            self.assertEqual(len(g2["cycles"][0]), 2)
+            self.assertTrue(all(n["in_cycle"] for n in g2["nodes"]))
+            self.assertTrue(all(e["in_cycle"] for e in g2["edges"]))
+
+            g3 = build_graph(store, target="f1", mode="calls", depth=4)
+            self.assertEqual(g3["stats"]["cycle_count"], 1)
+            self.assertEqual(len(g3["cycles"][0]), 3)
+            self.assertTrue(all(n["in_cycle"] for n in g3["nodes"]))
+
+            g_self = build_graph(store, target="rec", mode="calls", depth=2)
+            self.assertEqual(g_self["stats"]["cycle_count"], 1)
+            self.assertEqual(len(g_self["cycles"][0]), 1)
+            self.assertTrue(g_self["nodes"][0]["in_cycle"])
+            self.assertTrue(g_self["edges"][0]["in_cycle"])
+
+    def test_truncation_max_nodes_and_max_edges(self) -> None:
+        self._write("hub.py", "def hub():\n    return 0\n")
+        for i in range(6):
+            self._write(f"s{i}.py", f"from hub import hub\n\ndef caller_{i}():\n    return hub()\n")
+
+        with CodeMapStore(self.repo, cache_dir=self.cache) as store:
+            store.sync()
+            g_nodes = build_graph(store, target="hub", mode="calls", direction="in", max_nodes=3, max_edges=50)
+            self.assertTrue(g_nodes["truncated"])
+            self.assertEqual(g_nodes["stats"]["node_count"], 3)
+            self.assertEqual(g_nodes["stats"]["omitted_nodes"], 4)
+            self.assertEqual(g_nodes["stats"]["omitted_edges"], 4)
+
+            g_edges = build_graph(store, target="hub", mode="calls", direction="in", max_nodes=20, max_edges=2)
+            self.assertTrue(g_edges["truncated"])
+            self.assertEqual(g_edges["stats"]["edge_count"], 2)
+            self.assertEqual(g_edges["stats"]["omitted_nodes"], 0)
+            self.assertEqual(g_edges["stats"]["omitted_edges"], 4)
+
+    def test_escaping_mermaid_dot_and_html_security(self) -> None:
+        payload = {
+            "command": "graph",
+            "found": True,
+            "ambiguous": False,
+            "mode": "calls",
+            "target": 'end"subgraph</script><img src=x onerror=alert(1)>',
+            "direction": "both",
+            "depth": 2,
+            "collapsed_dir_depth": None,
+            "nodes": [
+                {
+                    "id": "n0",
+                    "key": "k0",
+                    "label": 'end "subgraph" <a>&; %% \n\\path',
+                    "kind": "function",
+                    "path": "a.py",
+                    "start_line": 1,
+                    "end_line": 5,
+                    "signature": "</script><img src=x onerror=alert(1)>",
+                    "cluster": "dir/sub",
+                    "is_target": True,
+                    "is_test": False,
+                    "is_external": False,
+                    "in_cycle": False,
+                    "in_degree": 0,
+                    "out_degree": 1,
+                },
+                {
+                    "id": "n1",
+                    "key": "k1",
+                    "label": "normal_fn",
+                    "kind": "function",
+                    "path": "b.py",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "signature": "",
+                    "cluster": "dir/other",
+                    "is_target": False,
+                    "is_test": False,
+                    "is_external": False,
+                    "in_cycle": False,
+                    "in_degree": 1,
+                    "out_degree": 0,
+                },
+            ],
+            "edges": [
+                {
+                    "source": "n0",
+                    "target": "n1",
+                    "kind": "calls",
+                    "label": 'calls "x"; %%',
+                    "weight": 1,
+                    "confidence": 1.0,
+                    "heuristic": False,
+                    "in_cycle": False,
+                    "line": 2,
+                }
+            ],
+            "clusters": [
+                {"id": "c0", "label": "dir/sub", "node_ids": ["n0"]},
+                {"id": "c1", "label": "dir/other", "node_ids": ["n1"]},
+            ],
+            "cycles": [],
+            "stats": {
+                "node_count": 2,
+                "edge_count": 1,
+                "omitted_nodes": 0,
+                "omitted_edges": 0,
+                "cycle_count": 0,
+            },
+            "truncated": False,
+            "caveat": "static caveat",
+        }
+
+        mmd = format_graph(payload, fmt="mermaid")
+        self.assertIn("flowchart LR", mmd)
+        self.assertIn("#quot;", mmd)
+        self.assertIn("#lt;", mmd)
+        self.assertIn("#gt;", mmd)
+        self.assertIn("#amp;", mmd)
+        self.assertIn("#59;", mmd)
+        self.assertIn("#37;#37;", mmd)
+        self.assertNotIn("%%", mmd)
+        # Node IDs are safe n0/n1 so reserved words like 'end'/'subgraph' stay inside quotes
+        self.assertIn('n0["end #quot;subgraph#quot;', mmd)
+
+        dot = format_graph(payload, fmt="dot")
+        self.assertIn("digraph codemap {", dot)
+        self.assertIn('\\"subgraph\\"', dot)
+        self.assertIn("\\\\path", dot)
+        self.assertIn("\\n", dot)
+
+        html_doc = format_graph(payload, fmt="html")
+        self.assertTrue(html_doc.startswith("<!DOCTYPE html>"))
+        self.assertIn('<meta http-equiv="Content-Security-Policy"', html_doc)
+        self.assertNotIn("innerHTML", html_doc)
+        self.assertNotIn("</script><img", html_doc)
+        self.assertIn("\\u003c/script\\u003e\\u003cimg", html_doc)
+
+    def test_cli_graph_smoke_all_formats_against_this_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "cache"
+            for fmt, expected in (
+                ("mermaid", "flowchart LR"),
+                ("text", "Graph [deps]"),
+                ("dot", "digraph codemap {"),
+                ("json", '"command": "graph"'),
+                ("html", "<!DOCTYPE html>"),
+            ):
+                res = run_codemap("graph", "--format", fmt, cache_dir=cache_dir)
+                self.assertEqual(res.returncode, 0, msg=f"fmt={fmt} stderr={res.stderr}")
+                self.assertIn(expected, res.stdout)
+                if fmt == "json":
+                    data = json.loads(res.stdout)
+                    self.assertEqual(data["command"], "graph")
+                    self.assertTrue(data["found"])
+                    self.assertGreater(data["stats"]["node_count"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

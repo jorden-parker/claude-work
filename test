@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 
 sys.dont_write_bytecode = True
+import atexit
 import importlib.machinery
 import importlib.util
 import json
@@ -32,17 +33,21 @@ def load_install_module():
 
 MOD = load_install_module()
 
+_ISOLATED_HOST_TMP = tempfile.TemporaryDirectory(prefix="claude-work-test-isolated-")
+atexit.register(_ISOLATED_HOST_TMP.cleanup)
+
 
 def run_cli(*args: str, env: dict | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
     run_env = os.environ.copy()
     run_env.pop("CLAUDE_CONFIG_DIR", None)
-    run_env.pop("WORK_CLAUDE_MANAGED_DIR", None)
+    run_env["WORK_CLAUDE_MANAGED_DIR"] = str(Path(_ISOLATED_HOST_TMP.name) / "nonexistent-managed")
+    run_env["CLAUDE_CODEMAP_CACHE_DIR"] = str(Path(_ISOLATED_HOST_TMP.name) / "nonexistent-cache")
     for var in MOD.OVERRIDE_ENV_VARS:
         run_env.pop(var, None)
     if env:
         run_env.update(env)
     return subprocess.run(
-        [sys.executable, str(INSTALL_PATH), *args],
+        [sys.executable, "-B", str(INSTALL_PATH), *args],
         capture_output=True,
         text=True,
         env=run_env,
@@ -70,9 +75,11 @@ class ContentSanityTests(unittest.TestCase):
 
     def test_new_rules_and_claude_md_have_expected_guidance(self) -> None:
         claude_md = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
-        self.assertIn("<!-- codegraph:start -->", claude_md)
-        self.assertIn("<!-- codegraph:end -->", claude_md)
-        self.assertIn("## CodeGraph", claude_md)
+        self.assertIn("<!-- codemap:start -->", claude_md)
+        self.assertIn("<!-- codemap:end -->", claude_md)
+        self.assertIn("## Codemap", claude_md)
+        self.assertIn("~/.claude/bin/codemap", claude_md)
+        self.assertIn("graph [target]", claude_md)
         self.assertIn("Workdesk", claude_md)
 
         token_rule = (ROOT / "rules" / "token-efficiency.md").read_text(encoding="utf-8")
@@ -81,6 +88,7 @@ class ContentSanityTests(unittest.TestCase):
         self.assertIn("output tokens", token_rule.lower())
         self.assertIn("session cost", token_rule.lower())
         self.assertIn("set -o pipefail", token_rule)
+        self.assertNotIn("head -n", token_rule)
         self.assertIn("ultrathink", token_rule)
         self.assertIn("/workdesk:handoff", token_rule)
 
@@ -206,6 +214,12 @@ class PatcherEndToEndTests(unittest.TestCase):
         r_ok = run_cli("--yes", "--claude-dir", str(d))
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertTrue((d / "CLAUDE.md").is_file())
+        self.assertTrue((d / "bin" / "codemap").is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(d / "bin" / "codemap").st_mode), 0o755)
+        for mod_name in ("__init__.py", "parsers.py", "store.py", "query.py", "graph.py", "graph_html.py", "cli.py"):
+            mod_path = d / "codemap" / mod_name
+            self.assertTrue(mod_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(mod_path).st_mode), 0o644)
         self.assertTrue((d / "output-styles" / "adhd.md").is_file())
         self.assertTrue((d / "rules" / "ponytail-ultra.md").is_file())
         self.assertTrue((d / "rules" / "token-efficiency.md").is_file())
@@ -216,6 +230,7 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(installed_settings["effortLevel"], "medium")
         self.assertEqual(installed_settings["autoCompactWindow"], 200000)
         self.assertIn("Restart Claude Code", r_ok.stdout)
+        self.assertIn("codemap", r_ok.stdout)
 
         # Idempotent second install is a no-op
         r_again = run_cli("--yes", "--claude-dir", str(d))
@@ -227,6 +242,7 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
         self.assertIn("set in user settings; confirm with /status", r_st.stdout)
         self.assertIn("CLAUDE.md", r_st.stdout)
+        self.assertIn("bin/codemap", r_st.stdout)
         self.assertIn("effortLevel", r_st.stdout)
         self.assertIn("autoCompactWindow", r_st.stdout)
         self.assertNotIn("(active)", r_st.stdout)
@@ -235,6 +251,9 @@ class PatcherEndToEndTests(unittest.TestCase):
         r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
         self.assertEqual(r_un.returncode, 0, r_un.stderr)
         self.assertFalse((d / "CLAUDE.md").exists())
+        self.assertFalse((d / "bin" / "codemap").exists())
+        self.assertFalse((d / "bin").exists())
+        self.assertFalse((d / "codemap").exists())
         self.assertFalse((d / "output-styles" / "adhd.md").exists())
         self.assertFalse((d / "rules" / "ponytail-ultra.md").exists())
         self.assertFalse((d / "rules" / "token-efficiency.md").exists())
@@ -787,10 +806,12 @@ class PatcherEndToEndTests(unittest.TestCase):
 
     def test_manual_install_adopt_all_rules_and_cost_settings_then_uninstall(self) -> None:
         d = self.base / "manual-all"
-        (d / "output-styles").mkdir(parents=True)
-        (d / "rules").mkdir(parents=True)
         for key, src_path in MOD.SRC_FILES.items():
-            (d / MOD.REL_DESTS[key]).write_bytes(src_path.read_bytes())
+            dest = d / MOD.REL_DESTS[key]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(MOD.render_source_bytes(key, src_path.read_bytes(), d.resolve()))
+            if key in MOD.FILE_MODES:
+                os.chmod(dest, MOD.FILE_MODES[key])
         (d / "settings.json").write_text(
             json.dumps(
                 {
@@ -878,18 +899,34 @@ class PatcherEndToEndTests(unittest.TestCase):
             plan = MOD.build_install_plan(d, force=False)
             MOD.apply_install(plan)
             self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "low")
+            state_path = d / ".work-claude-defaults-state.json"
+            st_after = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("previousInstalled", st_after["settings"]["effortLevel"])
 
-            # Simulate crash where settings.json still had previousInstalled ("medium")
+            # After completed upgrade, user manually choosing old default ("medium") is respected on uninstall
             s = json.loads((d / "settings.json").read_text())
             s["effortLevel"] = "medium"
             (d / "settings.json").write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
-
-            un_plan = MOD.build_uninstall_plan(d, force=False)
-            MOD.apply_uninstall(un_plan)
-            self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "high")
+            un_plan_user = MOD.build_uninstall_plan(d, force=False)
+            MOD.apply_uninstall(un_plan_user)
+            self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "medium")
         finally:
             MOD.MANAGED_TOP_LEVEL_SETTINGS.clear()
             MOD.MANAGED_TOP_LEVEL_SETTINGS.update(orig_defaults)
+
+        # True mid-install crash before Step 5: state still records previousInstalled ("medium")
+        d_crash = self.base / "default-change-crash"
+        d_crash.mkdir()
+        (d_crash / "settings.json").write_text('{\n  "effortLevel": "high"\n}\n', encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d_crash)).returncode, 0)
+        crash_state_path = d_crash / ".work-claude-defaults-state.json"
+        st = json.loads(crash_state_path.read_text(encoding="utf-8"))
+        st["settings"]["effortLevel"]["previousInstalled"] = "medium"
+        st["settings"]["effortLevel"]["installed"] = "low"
+        crash_state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+        un_plan_crash = MOD.build_uninstall_plan(d_crash, force=False)
+        MOD.apply_uninstall(un_plan_crash)
+        self.assertEqual(json.loads((d_crash / "settings.json").read_text())["effortLevel"], "high")
 
     def test_uninstall_reverts_previously_tracked_setting_removed_from_managed_list(self) -> None:
         d = self.base / "removed-setting"
@@ -917,33 +954,33 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertIn("Corrupt state file", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
-    def test_claude_md_preserves_custom_codegraph_on_upgrade_and_protects_on_uninstall(self) -> None:
-        d = self.base / "claude-md-codegraph"
+    def test_claude_md_preserves_custom_codemap_on_upgrade_and_protects_on_uninstall(self) -> None:
+        d = self.base / "claude-md-codemap"
         self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
 
         claude_md = d / "CLAUDE.md"
         original_text = claude_md.read_text(encoding="utf-8")
         custom_block = (
-            "<!-- codegraph:start -->\n"
-            "Always query CodeGraph MCP (`codegraph_search`) before grepping symbols.\n"
-            "<!-- codegraph:end -->"
+            "<!-- codemap:start -->\n"
+            "Always query custom codemap flags (`--scope src/`) before grepping symbols.\n"
+            "<!-- codemap:end -->"
         )
-        old_block = MOD.extract_codegraph_block(original_text)
+        old_block = MOD.extract_codemap_block(original_text)
         assert old_block is not None
         claude_md.write_text(original_text.replace(old_block, custom_block, 1), encoding="utf-8")
 
-        # Reinstall is a no-op and preserves custom CodeGraph instructions
+        # Reinstall is a no-op and preserves custom Codemap instructions
         r_re = run_cli("--yes", "--claude-dir", str(d))
         self.assertEqual(r_re.returncode, 0, r_re.stderr)
         self.assertIn("Already up to date.", r_re.stdout)
-        self.assertIn("codegraph_search", claude_md.read_text(encoding="utf-8"))
+        self.assertIn("--scope src/", claude_md.read_text(encoding="utf-8"))
 
-        # Status succeeds and reports customized CodeGraph section
+        # Status succeeds and reports customized Codemap section
         r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
         self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
-        self.assertIn("CodeGraph section customized", r_st.stdout)
+        self.assertIn("Codemap section customized", r_st.stdout)
 
-        # Simulate upstream template update outside markers: merge preserves custom CodeGraph block
+        # Simulate upstream template update outside markers: merge preserves custom Codemap block
         old_template = original_text.replace("# Global Claude Code Instructions", "# Older Global Instructions")
         claude_md.write_text(old_template.replace(old_block, custom_block, 1), encoding="utf-8")
         state_path = d / ".work-claude-defaults-state.json"
@@ -955,13 +992,13 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
         updated_text = claude_md.read_text(encoding="utf-8")
         self.assertIn("# Global Claude Code Instructions", updated_text)
-        self.assertIn("codegraph_search", updated_text)
+        self.assertIn("--scope src/", updated_text)
 
-        # Uninstall without --force protects custom CodeGraph instructions
+        # Uninstall without --force protects custom Codemap instructions
         r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
         self.assertNotEqual(r_un.returncode, 0)
         self.assertTrue(claude_md.is_file())
-        self.assertIn("codegraph_search", claude_md.read_text(encoding="utf-8"))
+        self.assertIn("--scope src/", claude_md.read_text(encoding="utf-8"))
 
         # Uninstall with --force backs up and removes
         r_un_f = run_cli("uninstall", "--yes", "--force", "--claude-dir", str(d))
@@ -986,6 +1023,658 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads((d_no_state / "settings.json").read_text()), {})
         self.assertFalse((d_no_state / "CLAUDE.md").exists())
+
+    def test_force_install_on_modified_claude_md_preserves_custom_codemap_block(self) -> None:
+        d = self.base / "force-codemap"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        claude_md = d / "CLAUDE.md"
+        custom_block = (
+            "<!-- codemap:start -->\n"
+            "Use custom codemap instructions (`codemap_custom_query`) for symbol lookups.\n"
+            "<!-- codemap:end -->"
+        )
+        locally_modified = "# Local Custom Header\n\nSome local edit.\n\n" + custom_block + "\n"
+        claude_md.write_text(locally_modified, encoding="utf-8")
+
+        # Without --force, local edit outside markers triggers conflict
+        r_conflict = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_conflict.returncode, 0)
+        self.assertIn("CONFLICT", r_conflict.stdout)
+
+        # With --force, local edit is backed up and overwritten while custom Codemap block is preserved
+        r_force = run_cli("--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_force.returncode, 0, r_force.stdout + r_force.stderr)
+        self.assertIn("preserving custom Codemap section", r_force.stdout)
+        updated = claude_md.read_text(encoding="utf-8")
+        self.assertIn("# Global Claude Code Instructions", updated)
+        self.assertIn("codemap_custom_query", updated)
+        self.assertNotIn("# Local Custom Header", updated)
+        self.assertTrue(any((d / "backups").glob("CLAUDE.md.*.bak")))
+
+        # Subsequent status reports clean customized install
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertIn("Codemap section customized", r_st.stdout)
+
+    def test_symlinked_settings_to_directory_raises_clean_patch_error(self) -> None:
+        d = self.base / "settings-sym-dir"
+        d.mkdir()
+        target_dir = self.base / "real-dir"
+        target_dir.mkdir()
+        settings_link = d / "settings.json"
+        os.symlink(target_dir, settings_link)
+
+        with self.assertRaises(MOD.PatchError) as ctx:
+            MOD.resolve_settings_target(settings_link)
+        self.assertIn("Expected a file", str(ctx.exception))
+
+        r_in = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_in.returncode, 0)
+        self.assertIn("Expected a file", r_in.stderr)
+        self.assertNotIn("Traceback", r_in.stderr)
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertNotEqual(r_st.returncode, 0)
+        self.assertIn("Expected a file", r_st.stdout)
+        self.assertNotIn("Traceback", r_st.stderr)
+
+    def test_new_backups_dir_created_with_0700_permissions(self) -> None:
+        d = self.base / "backup-perms"
+        d.mkdir()
+        (d / "settings.json").write_text('{"theme": "dark"}\n', encoding="utf-8")
+        os.chmod(d / "settings.json", 0o600)
+
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        backup_dir = d / "backups"
+        self.assertTrue(backup_dir.is_dir())
+        self.assertEqual(stat.S_IMODE(os.lstat(backup_dir).st_mode), 0o700)
+
+    def test_status_env_overrides_ignore_matching_defaults_and_warn_on_differences(self) -> None:
+        d = self.base / "env-defaults"
+        d.mkdir()
+        (d / "settings.json").write_text(
+            json.dumps(
+                {
+                    "env": {
+                        "CLAUDE_CODE_EFFORT_LEVEL": "MEDIUM",
+                        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000",
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        # Matching process env & settings.json env must not warn
+        r_match = run_cli(
+            "status",
+            "--claude-dir",
+            str(d),
+            cwd=self.base,
+            env={
+                "CLAUDE_CODE_EFFORT_LEVEL": "medium",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000",
+            },
+        )
+        self.assertEqual(r_match.returncode, 0, r_match.stdout + r_match.stderr)
+        self.assertNotIn("Warnings:", r_match.stdout)
+
+        # Differing values and CLAUDE_AUTOCOMPACT_PCT_OVERRIDE still warn
+        r_diff = run_cli(
+            "status",
+            "--claude-dir",
+            str(d),
+            cwd=self.base,
+            env={
+                "CLAUDE_CODE_EFFORT_LEVEL": "high",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000",
+                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80",
+            },
+        )
+        self.assertEqual(r_diff.returncode, 0, r_diff.stdout + r_diff.stderr)
+        self.assertIn("CLAUDE_CODE_EFFORT_LEVEL='high'", r_diff.stdout)
+        self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW='400000'", r_diff.stdout)
+        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE='80'", r_diff.stdout)
+
+    def test_codemap_install_run_no_pycache_and_clean_uninstall(self) -> None:
+        d = self.base / "codemap-e2e"
+        sample_repo = self.base / "sample-repo"
+        sample_repo.mkdir()
+        (sample_repo / "app.py").write_text(
+            "def greet(name: str) -> str:\n    return f'hi {name}'\n\ndef main() -> None:\n    greet('world')\n",
+            encoding="utf-8",
+        )
+        cache_dir = self.base / "codemap-cache"
+
+        r_in = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+
+        codemap_bin = d / "bin" / "codemap"
+        self.assertTrue(codemap_bin.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(codemap_bin).st_mode), 0o755)
+        for mod_name in ("__init__.py", "parsers.py", "store.py", "query.py", "graph.py", "graph_html.py", "cli.py"):
+            mod_path = d / "codemap" / mod_name
+            self.assertTrue(mod_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(mod_path).st_mode), 0o644)
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+
+        # Execute the installed binary directly against the sample repo
+        run_env = os.environ.copy()
+        run_env["CLAUDE_CODEMAP_CACHE_DIR"] = str(cache_dir)
+        r_cm = subprocess.run(
+            [str(codemap_bin), "status", "--repo", str(sample_repo)],
+            capture_output=True,
+            text=True,
+            env=run_env,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(r_cm.returncode, 0, r_cm.stdout + r_cm.stderr)
+        self.assertIn("files", r_cm.stdout.lower())
+
+        # Must create zero __pycache__ dirs or .pyc files in claude_dir/codemap
+        pycache_entries = list((d / "codemap").rglob("__pycache__")) + list((d / "codemap").rglob("*.pyc"))
+        self.assertEqual(pycache_entries, [])
+
+        # Uninstall removes all codemap files and cleans up empty bin/ and codemap/ dirs
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stdout + r_un.stderr)
+        self.assertFalse(codemap_bin.exists())
+        self.assertFalse((d / "bin").exists())
+        self.assertFalse((d / "codemap").exists())
+
+    def test_dry_run_fresh_install_uses_compact_summary_for_codemap_files(self) -> None:
+        d = self.base / "dry-run-compact"
+        r = run_cli("--dry-run", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(d.exists())
+
+        self.assertRegex(r.stdout, r"\[create\]\s+bin/codemap \(\d+ lines, 0755\)")
+        self.assertRegex(r.stdout, r"\[create\]\s+codemap/parsers\.py \(\d+ lines, 0644\)")
+        self.assertRegex(r.stdout, r"\[create\]\s+codemap/cli\.py \(\d+ lines, 0644\)")
+        self.assertNotIn("+++ b/codemap/parsers.py", r.stdout)
+        self.assertNotIn("+++ b/bin/codemap", r.stdout)
+        # Markdown files and settings.json still show full unified diffs
+        self.assertIn("+++ b/CLAUDE.md", r.stdout)
+        self.assertIn("+++ b/settings.json", r.stdout)
+
+    def test_missing_execute_bit_on_codemap_bin_detected_and_repaired_without_force(self) -> None:
+        d = self.base / "codemap-chmod"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        codemap_bin = d / "bin" / "codemap"
+        os.chmod(codemap_bin, 0o644)
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertNotEqual(r_st.returncode, 0)
+        self.assertIn("not executable", r_st.stdout)
+
+        r_fix = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_fix.returncode, 0, r_fix.stdout + r_fix.stderr)
+        self.assertIn("restoring executable permissions", r_fix.stdout)
+        self.assertEqual(stat.S_IMODE(os.lstat(codemap_bin).st_mode), 0o755)
+
+        r_st2 = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st2.returncode, 0, r_st2.stdout + r_st2.stderr)
+
+    def test_upgrade_from_legacy_empty_codegraph_placeholder_to_codemap_without_force(self) -> None:
+        d = self.base / "legacy-empty-codegraph"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        legacy_claude_md = (
+            "# Global Claude Code Instructions\n\n"
+            "## CodeGraph\n\n"
+            f"{MOD.LEGACY_CODEGRAPH_PLACEHOLDER}\n"
+        )
+        claude_md = d / "CLAUDE.md"
+        claude_md.write_text(legacy_claude_md, encoding="utf-8")
+
+        # Simulate pre-codemap state & disk layout
+        state_path = d / ".work-claude-defaults-state.json"
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["files"]["claude-md"]["sha256"] = MOD.ownership_hash("claude-md", legacy_claude_md.encode("utf-8"))
+        for k in list(st["files"].keys()):
+            if k.startswith("codemap-"):
+                st["files"].pop(k)
+                p = d / MOD.REL_DESTS[k]
+                if p.exists():
+                    p.unlink()
+        state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+        r_up = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
+        upgraded = claude_md.read_text(encoding="utf-8")
+        self.assertIn("## Codemap", upgraded)
+        self.assertIn("<!-- codemap:start -->", upgraded)
+        self.assertIn(f"{d}/bin/codemap", upgraded)
+        self.assertNotIn("<!-- codegraph:start -->", upgraded)
+        self.assertTrue((d / "bin" / "codemap").is_file())
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertNotIn("customized", r_st.stdout)
+
+    def test_upgrade_from_legacy_custom_codegraph_block_preserves_custom_content(self) -> None:
+        d = self.base / "legacy-custom-codegraph"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        legacy_custom = (
+            "# Global Claude Code Instructions\n\n"
+            "## CodeGraph\n\n"
+            "<!-- codegraph:start -->\n"
+            "Prefer internal graph tool for monorepo lookups.\n"
+            "<!-- codegraph:end -->\n"
+        )
+        claude_md = d / "CLAUDE.md"
+        claude_md.write_text(legacy_custom, encoding="utf-8")
+
+        state_path = d / ".work-claude-defaults-state.json"
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["files"]["claude-md"]["sha256"] = MOD.ownership_hash("claude-md", legacy_custom.encode("utf-8"))
+        state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+        r_up = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
+        self.assertIn("preserving custom Codemap section", r_up.stdout)
+
+        upgraded = claude_md.read_text(encoding="utf-8")
+        self.assertIn("## Codemap", upgraded)
+        self.assertIn("<!-- codemap:start -->", upgraded)
+        self.assertIn("Prefer internal graph tool for monorepo lookups.", upgraded)
+        self.assertIn("<!-- codemap:end -->", upgraded)
+        self.assertNotIn("<!-- codegraph:start -->", upgraded)
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertIn("Codemap section customized", r_st.stdout)
+
+        # Uninstall without --force still protects the migrated custom instructions
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_un.returncode, 0)
+        self.assertTrue(claude_md.is_file())
+        self.assertIn("Prefer internal graph tool for monorepo lookups.", claude_md.read_text(encoding="utf-8"))
+
+    def test_local_edit_to_codemap_bin_conflicts_unless_force(self) -> None:
+        d = self.base / "codemap-edit"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        codemap_bin = d / "bin" / "codemap"
+        codemap_bin.write_text("#!/usr/bin/env python3\nprint('local tweak')\n", encoding="utf-8")
+        os.chmod(codemap_bin, 0o755)
+
+        r_re = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_re.returncode, 0)
+        self.assertIn("CONFLICT", r_re.stdout)
+        self.assertIn("-print('local tweak')", r_re.stdout)
+        self.assertIn("local tweak", codemap_bin.read_text(encoding="utf-8"))
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_un.returncode, 0)
+        self.assertTrue(codemap_bin.is_file())
+        self.assertIn("local tweak", codemap_bin.read_text(encoding="utf-8"))
+
+        r_force = run_cli("--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_force.returncode, 0, r_force.stdout + r_force.stderr)
+        self.assertEqual(codemap_bin.read_bytes(), (ROOT / "bin" / "codemap").read_bytes())
+        self.assertEqual(stat.S_IMODE(os.lstat(codemap_bin).st_mode), 0o755)
+        self.assertTrue(any((d / "backups").glob("codemap.*.bak")))
+
+        r_un2 = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un2.returncode, 0, r_un2.stdout + r_un2.stderr)
+        self.assertFalse(codemap_bin.exists())
+        self.assertFalse((d / "bin").exists())
+
+    def test_status_warns_on_codegraph_mcp_server_in_claude_json_readonly(self) -> None:
+        d = self.base / "status-codegraph-mcp"
+        d.mkdir()
+        (d / "settings.json").write_text(
+            json.dumps({"enabledPlugins": {"codegraph@community": True}}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        claude_json = d / ".claude.json"
+        orig_claude_json = (
+            '{\n'
+            '  "mcpServers": {\n'
+            '    "work-CodeGraph-mcp": {"command": "npx", "args": ["codegraph-mcp"]}\n'
+            '  }\n'
+            '}\n'
+        )
+        claude_json.write_text(orig_claude_json, encoding="utf-8")
+
+        r = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Duplicate plugin enabled in user settings: codegraph@community", r.stdout)
+        self.assertIn("Separate CodeGraph MCP server 'work-CodeGraph-mcp'", r.stdout)
+        self.assertEqual(claude_json.read_text(encoding="utf-8"), orig_claude_json)
+
+    def test_shipped_codemap_block_auto_updates_without_false_customization(self) -> None:
+        d = self.base / "shipped-cm-update"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        claude_md = d / "CLAUDE.md"
+        orig_text = claude_md.read_text(encoding="utf-8")
+        old_block = MOD.extract_codemap_block(orig_text)
+        assert old_block is not None
+        older_default_block = (
+            "<!-- codemap:start -->\n"
+            "Older shipped Codemap instructions.\n"
+            "<!-- codemap:end -->"
+        )
+        older_text = orig_text.replace(old_block, older_default_block, 1)
+        claude_md.write_text(older_text, encoding="utf-8")
+
+        state_path = d / ".work-claude-defaults-state.json"
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["files"]["claude-md"]["codemapBlockSha256"] = MOD.codemap_block_hash(older_text.encode("utf-8"))
+        state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+        r_st_old = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertNotEqual(r_st_old.returncode, 0)
+        self.assertIn("older Codemap section", r_st_old.stdout)
+        self.assertNotIn("customized", r_st_old.stdout)
+
+        r_up = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
+        self.assertIn("updating default Codemap section", r_up.stdout)
+        self.assertEqual(claude_md.read_text(encoding="utf-8"), orig_text)
+
+        r_st_new = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st_new.returncode, 0, r_st_new.stdout + r_st_new.stderr)
+        self.assertNotIn("customized", r_st_new.stdout)
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stdout + r_un.stderr)
+        self.assertFalse(claude_md.exists())
+
+    def test_render_source_bytes_default_and_custom_dirs(self) -> None:
+        raw = (ROOT / "CLAUDE.md").read_bytes()
+        default_dir = (Path.home() / ".claude").resolve()
+        self.assertEqual(MOD.render_source_bytes(MOD.CLAUDE_MD_KEY, raw, default_dir), raw)
+
+        custom_dir = self.base / "custom-claude"
+        rendered = MOD.render_source_bytes(MOD.CLAUDE_MD_KEY, raw, custom_dir).decode("utf-8")
+        self.assertIn(f"{custom_dir}/bin/codemap", rendered)
+        self.assertIn(f"{custom_dir}/rules/", rendered)
+        self.assertNotIn("~/.claude/bin/codemap", rendered)
+
+    def test_symlinked_parent_dir_and_self_checkout_refused(self) -> None:
+        d = self.base / "sym-parent"
+        outside = self.base / "outside-rules"
+        outside.mkdir()
+        (outside / "ponytail-ultra.md").write_text("# precious\n", encoding="utf-8")
+        d.mkdir()
+        os.symlink(outside, d / "rules")
+
+        r_inst = run_cli("--yes", "--force", "--claude-dir", str(d))
+        self.assertNotEqual(r_inst.returncode, 0)
+        self.assertIn("parent directory", r_inst.stderr)
+        self.assertIn("symlink", r_inst.stderr)
+        self.assertTrue((outside / "ponytail-ultra.md").is_file())
+
+        r_un = run_cli("uninstall", "--yes", "--force", "--claude-dir", str(d))
+        self.assertNotEqual(r_un.returncode, 0)
+        self.assertTrue((outside / "ponytail-ultra.md").is_file())
+
+        r_self = run_cli("--yes", "--force", "--claude-dir", str(ROOT))
+        self.assertNotEqual(r_self.returncode, 0)
+        self.assertIn("repository directory", r_self.stderr)
+
+    def test_relative_backup_move_missing_deleted_restore_symlink_and_idempotency(self) -> None:
+        # 1. Force-install over personal CLAUDE.md, move config dir, delete dest, uninstall restores original
+        d1 = self.base / "bak-move-src"
+        d1.mkdir()
+        (d1 / "CLAUDE.md").write_text("# personal instructions\n", encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--force", "--claude-dir", str(d1)).returncode, 0)
+
+        st = json.loads((d1 / ".work-claude-defaults-state.json").read_text(encoding="utf-8"))
+        self.assertFalse(Path(st["files"]["claude-md"]["backup"]).is_absolute())
+
+        d2 = self.base / "bak-move-dst"
+        d1.rename(d2)
+        (d2 / "CLAUDE.md").unlink()
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d2))
+        self.assertEqual(r_un.returncode, 0, r_un.stdout + r_un.stderr)
+        self.assertEqual((d2 / "CLAUDE.md").read_text(encoding="utf-8"), "# personal instructions\n")
+
+        # 2. Missing backup causes conflict and keeps state
+        d_miss = self.base / "bak-missing"
+        d_miss.mkdir()
+        (d_miss / "CLAUDE.md").write_text("# keep me\n", encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--force", "--claude-dir", str(d_miss)).returncode, 0)
+        for bak in (d_miss / "backups").glob("CLAUDE.md.*.bak"):
+            bak.unlink()
+        r_dry = run_cli("uninstall", "--dry-run", "--claude-dir", str(d_miss))
+        self.assertEqual(r_dry.returncode, 1)
+        r_miss_un = run_cli("uninstall", "--yes", "--claude-dir", str(d_miss))
+        self.assertNotEqual(r_miss_un.returncode, 0)
+        self.assertTrue((d_miss / ".work-claude-defaults-state.json").is_file())
+
+        # 3. Colliding symlink basenames produce distinct backups & symlinks restore as symlinks
+        d_sym = self.base / "sym-collide"
+        (d_sym / "rules").mkdir(parents=True)
+        src_a = self.base / "dir_a" / "rule.md"
+        src_b = self.base / "dir_b" / "rule.md"
+        src_a.parent.mkdir()
+        src_b.parent.mkdir()
+        src_a.write_text("# from A\n", encoding="utf-8")
+        src_b.write_text("# from B\n", encoding="utf-8")
+        os.symlink(src_a, d_sym / "rules" / "tdd.md")
+        os.symlink(src_b, d_sym / "rules" / "token-efficiency.md")
+        self.assertEqual(run_cli("--yes", "--force", "--claude-dir", str(d_sym)).returncode, 0)
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d_sym)).returncode, 0)
+        self.assertTrue(os.path.islink(d_sym / "rules" / "tdd.md"))
+        self.assertTrue(os.path.islink(d_sym / "rules" / "token-efficiency.md"))
+        self.assertEqual(os.readlink(d_sym / "rules" / "tdd.md"), str(src_a))
+        self.assertEqual(os.readlink(d_sym / "rules" / "token-efficiency.md"), str(src_b))
+
+        # 4. Interrupted uninstall idempotency: dest already equals original backup
+        d_idem = self.base / "un-idem"
+        d_idem.mkdir()
+        (d_idem / "CLAUDE.md").write_text("# original user file\n", encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--force", "--claude-dir", str(d_idem)).returncode, 0)
+        (d_idem / "CLAUDE.md").write_text("# original user file\n", encoding="utf-8")
+        r_idem = run_cli("uninstall", "--yes", "--claude-dir", str(d_idem))
+        self.assertEqual(r_idem.returncode, 0, r_idem.stdout + r_idem.stderr)
+        self.assertEqual((d_idem / "CLAUDE.md").read_text(encoding="utf-8"), "# original user file\n")
+
+    def test_unknown_state_version_retired_key_malformed_markers_nan_and_stdlib_shadow(self) -> None:
+        # Unknown state version rejected cleanly
+        d_ver = self.base / "state-v3"
+        d_ver.mkdir()
+        (d_ver / ".work-claude-defaults-state.json").write_text('{"version": 3, "files": {}}\n', encoding="utf-8")
+        r_ver = run_cli("--yes", "--claude-dir", str(d_ver))
+        self.assertNotEqual(r_ver.returncode, 0)
+        self.assertIn("Unsupported state version", r_ver.stderr)
+
+        # Retired key in state cleaned up on uninstall
+        d_ret = self.base / "retired-key"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d_ret)).returncode, 0)
+        retired_file = d_ret / "rules" / "obsolete.md"
+        retired_file.write_text("# obsolete\n", encoding="utf-8")
+        ret_state_path = d_ret / ".work-claude-defaults-state.json"
+        st_ret = json.loads(ret_state_path.read_text(encoding="utf-8"))
+        st_ret["files"]["obsolete"] = {
+            "sha256": MOD.sha256_bytes(b"# obsolete\n"),
+            "relDest": "rules/obsolete.md",
+            "backup": None,
+        }
+        ret_state_path.write_text(json.dumps(st_ret, indent=2) + "\n", encoding="utf-8")
+        r_ret = run_cli("uninstall", "--yes", "--claude-dir", str(d_ret))
+        self.assertEqual(r_ret.returncode, 0, r_ret.stdout + r_ret.stderr)
+        self.assertFalse(retired_file.exists())
+
+        # Malformed Codemap markers warn explicitly under --force
+        d_mm = self.base / "malformed-markers"
+        d_mm.mkdir()
+        (d_mm / "CLAUDE.md").write_text("# custom\n<!-- codemap:start -->\nunclosed\n", encoding="utf-8")
+        r_mm = run_cli("--yes", "--force", "--claude-dir", str(d_mm))
+        self.assertEqual(r_mm.returncode, 0, r_mm.stdout + r_mm.stderr)
+        self.assertIn("malformed Codemap markers", r_mm.stdout)
+
+        # NaN in settings.json rejected cleanly
+        d_nan = self.base / "nan-settings"
+        d_nan.mkdir()
+        (d_nan / "settings.json").write_text('{"x": NaN}\n', encoding="utf-8")
+        r_nan = run_cli("--yes", "--claude-dir", str(d_nan))
+        self.assertNotEqual(r_nan.returncode, 0)
+        self.assertIn("NaN", r_nan.stderr)
+
+        # bin/codemap unaffected by dummy argparse.py in claude_dir
+        d_shadow = self.base / "stdlib-shadow"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d_shadow)).returncode, 0)
+        (d_shadow / "argparse.py").write_text("raise RuntimeError('shadowed')\n", encoding="utf-8")
+        r_cm = subprocess.run(
+            [str(d_shadow / "bin" / "codemap"), "--version"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(r_cm.returncode, 0, r_cm.stderr)
+
+    def test_codemap_graph_modules_installed_tracked_status_and_uninstalled(self) -> None:
+        d = self.base / "codemap-graph-modules"
+        r_in = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_in.returncode, 0, r_in.stdout + r_in.stderr)
+
+        state = json.loads((d / ".work-claude-defaults-state.json").read_text(encoding="utf-8"))
+        for key, filename in (("codemap-graph", "graph.py"), ("codemap-graph-html", "graph_html.py")):
+            dest = d / "codemap" / filename
+            self.assertTrue(dest.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o644)
+            self.assertIn(key, state["files"])
+            self.assertEqual(state["files"][key]["relDest"], f"codemap/{filename}")
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertIn("codemap/graph.py", r_st.stdout)
+        self.assertIn("codemap/graph_html.py", r_st.stdout)
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stdout + r_un.stderr)
+        self.assertFalse((d / "codemap" / "graph.py").exists())
+        self.assertFalse((d / "codemap" / "graph_html.py").exists())
+        self.assertFalse((d / "codemap").exists())
+
+    def test_symlinked_and_readonly_backups_dir_rejected_before_mutation(self) -> None:
+        # 1. Symlinked backups/ rejected during preflight before any file mutation
+        d_sym = self.base / "sym-backups"
+        d_sym.mkdir()
+        outside = self.base / "outside-backups"
+        outside.mkdir()
+        os.symlink(outside, d_sym / "backups")
+        orig_settings = '{"existing": true}\n'
+        (d_sym / "settings.json").write_text(orig_settings, encoding="utf-8")
+
+        r_sym = run_cli("--yes", "--claude-dir", str(d_sym))
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertIn("symlink", r_sym.stderr.lower())
+        self.assertNotIn("Traceback", r_sym.stderr)
+        self.assertEqual((d_sym / "settings.json").read_text(encoding="utf-8"), orig_settings)
+        self.assertFalse((d_sym / "CLAUDE.md").exists())
+        self.assertFalse((d_sym / ".work-claude-defaults-state.json").exists())
+
+        # 2. Read-only backups/ rejected during preflight before any file mutation
+        d_ro = self.base / "ro-backups"
+        d_ro.mkdir()
+        ro_backups = d_ro / "backups"
+        ro_backups.mkdir()
+        (d_ro / "settings.json").write_text(orig_settings, encoding="utf-8")
+        os.chmod(ro_backups, 0o500)
+        try:
+            if os.geteuid() != 0:
+                r_ro = run_cli("--yes", "--claude-dir", str(d_ro))
+                self.assertNotEqual(r_ro.returncode, 0)
+                self.assertIn("not writable", r_ro.stderr.lower())
+                self.assertNotIn("Traceback", r_ro.stderr)
+                self.assertEqual((d_ro / "settings.json").read_text(encoding="utf-8"), orig_settings)
+                self.assertFalse((d_ro / "CLAUDE.md").exists())
+                self.assertFalse((d_ro / ".work-claude-defaults-state.json").exists())
+        finally:
+            os.chmod(ro_backups, 0o700)
+
+    def test_corrupted_v1_state_non_string_backup_raises_clean_patch_error(self) -> None:
+        d = self.base / "corrupt-v1-backup"
+        d.mkdir()
+        (d / ".work-claude-defaults-state.json").write_text(
+            json.dumps({
+                "installedStyleName": "adhd",
+                "hadOutputStyle": False,
+                "previousOutputStyle": None,
+                "backups": {"style": 12345},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("backups.style", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_status_detects_mcp_json_subfolder_local_settings_and_logical_pwd(self) -> None:
+        d = self.base / "status-mcp-subfolder"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        repo = self.base / "mcp-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        (repo / "README").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+        (repo / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"team-codegraph": {"command": "npx", "args": ["codegraph"]}}}) + "\n",
+            encoding="utf-8",
+        )
+        sub = repo / "packages" / "web"
+        (sub / ".claude").mkdir(parents=True)
+        (sub / ".claude" / "settings.local.json").write_text(
+            '{"effortLevel": "high"}\n',
+            encoding="utf-8",
+        )
+
+        # Symlinked logical PWD pointing to sub, keyed by logical path in .claude.json
+        sym_sub = self.base / "sym-web"
+        os.symlink(sub, sym_sub)
+        (d / ".claude.json").write_text(
+            json.dumps({
+                "projects": {
+                    str(sym_sub): {
+                        "mcpServers": {
+                            "symlink-codegraph": {"command": "npx", "args": ["cg"]},
+                        }
+                    }
+                }
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        r = run_cli("status", "--claude-dir", str(d), env={"PWD": str(sym_sub)}, cwd=sub)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Separate CodeGraph MCP server 'team-codegraph'", r.stdout)
+        self.assertIn("Separate CodeGraph MCP server 'symlink-codegraph'", r.stdout)
+        self.assertIn("project local settings (cwd)", r.stdout)
+        self.assertIn("effortLevel = 'high'", r.stdout)
+
+    def test_space_in_claude_dir_quotes_codemap_bin_path_in_claude_md(self) -> None:
+        d = self.base / "my claude dir"
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        rendered = (d / "CLAUDE.md").read_text(encoding="utf-8")
+        expected_quoted = f"'{d.resolve()}/bin/codemap'"
+        self.assertIn(expected_quoted, rendered)
+        self.assertNotIn("~/.claude/bin/codemap", rendered)
+
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
 
 
 if __name__ == "__main__":

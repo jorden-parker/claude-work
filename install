@@ -2,7 +2,9 @@
 """Non-destructive Claude Code config patcher for work machines.
 
 Configures Claude Code natively (no third-party plugins, skills, or hooks):
-  - ~/.claude/CLAUDE.md                       (global instructions with preserved CodeGraph section)
+  - ~/.claude/CLAUDE.md                       (global instructions with preserved Codemap section)
+  - ~/.claude/bin/codemap                     (stdlib-only CLI code graph explorer, 0755)
+  - ~/.claude/codemap/*.py                    (codemap parser, SQLite index, query, and CLI modules)
   - ~/.claude/output-styles/adhd.md           (i-have-adhd output format)
   - ~/.claude/rules/ponytail-ultra.md         (ponytail ultra engineering rules)
   - ~/.claude/rules/token-efficiency.md       (output token & session cost reduction)
@@ -18,10 +20,12 @@ import difflib
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,11 +40,27 @@ MANAGED_TOP_LEVEL_SETTINGS: Dict[str, Any] = {
 STATE_FILENAME = ".work-claude-defaults-state.json"
 SCRIPT_DIR = Path(__file__).resolve().parent
 V1_FILE_KEYS = ("style", "rule")
+V1_STATE_KEYS = {"installedStyleName", "hadOutputStyle", "previousOutputStyle", "backups"}
 CLAUDE_MD_KEY = "claude-md"
-CODEGRAPH_START_MARKER = "<!-- codegraph:start -->"
-CODEGRAPH_END_MARKER = "<!-- codegraph:end -->"
+CODEMAP_START_MARKER = "<!-- codemap:start -->"
+CODEMAP_END_MARKER = "<!-- codemap:end -->"
+LEGACY_CODEGRAPH_START_MARKER = "<!-- codegraph:start -->"
+LEGACY_CODEGRAPH_END_MARKER = "<!-- codegraph:end -->"
+LEGACY_CODEGRAPH_PLACEHOLDER = (
+    "<!-- codegraph:start -->\n"
+    "<!-- Add CodeGraph usage instructions here. ./install preserves everything between these markers across updates. -->\n"
+    "<!-- codegraph:end -->"
+)
 SRC_FILES = {
     CLAUDE_MD_KEY: SCRIPT_DIR / "CLAUDE.md",
+    "codemap-bin": SCRIPT_DIR / "bin" / "codemap",
+    "codemap-init": SCRIPT_DIR / "codemap" / "__init__.py",
+    "codemap-parsers": SCRIPT_DIR / "codemap" / "parsers.py",
+    "codemap-store": SCRIPT_DIR / "codemap" / "store.py",
+    "codemap-query": SCRIPT_DIR / "codemap" / "query.py",
+    "codemap-graph": SCRIPT_DIR / "codemap" / "graph.py",
+    "codemap-graph-html": SCRIPT_DIR / "codemap" / "graph_html.py",
+    "codemap-cli": SCRIPT_DIR / "codemap" / "cli.py",
     "style": SCRIPT_DIR / "output-styles" / "adhd.md",
     "rule": SCRIPT_DIR / "rules" / "ponytail-ultra.md",
     "token-efficiency": SCRIPT_DIR / "rules" / "token-efficiency.md",
@@ -49,18 +69,33 @@ SRC_FILES = {
 }
 REL_DESTS = {
     CLAUDE_MD_KEY: Path("CLAUDE.md"),
+    "codemap-bin": Path("bin") / "codemap",
+    "codemap-init": Path("codemap") / "__init__.py",
+    "codemap-parsers": Path("codemap") / "parsers.py",
+    "codemap-store": Path("codemap") / "store.py",
+    "codemap-query": Path("codemap") / "query.py",
+    "codemap-graph": Path("codemap") / "graph.py",
+    "codemap-graph-html": Path("codemap") / "graph_html.py",
+    "codemap-cli": Path("codemap") / "cli.py",
     "style": Path("output-styles") / "adhd.md",
     "rule": Path("rules") / "ponytail-ultra.md",
     "token-efficiency": Path("rules") / "token-efficiency.md",
     "tdd": Path("rules") / "tdd.md",
     "self-describing-code": Path("rules") / "self-describing-code.md",
 }
-PLUGIN_CONFLICT_TOKENS = ("ponytail", "i-have-adhd", "caveman")
+FILE_MODES: Dict[str, int] = {
+    "codemap-bin": 0o755,
+}
+PLUGIN_CONFLICT_TOKENS = ("ponytail", "i-have-adhd", "caveman", "codegraph")
 OVERRIDE_ENV_VARS = (
     "CLAUDE_CODE_EFFORT_LEVEL",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
 )
+ENV_VAR_SETTING_MAP: Dict[str, str] = {
+    "CLAUDE_CODE_EFFORT_LEVEL": "effortLevel",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "autoCompactWindow",
+}
 
 
 class PatchError(Exception):
@@ -89,20 +124,26 @@ def _skip_ws(text: str, pos: int) -> int:
     return pos
 
 
+def _reject_json_constant(val: str) -> Any:
+    raise PatchError(f"Unsupported JSON constant {val!r}")
+
+
 def parse_top_level_object(raw: str, path_label: str) -> Tuple[Dict[str, Any], List[JsonMember], int, int]:
     """Validate JSON object and return (parsed_dict, members, open_brace, close_brace)."""
     if raw.strip() == "":
         return {}, [], -1, -1
 
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, PatchError):
+            raise
         raise PatchError(f"Cannot parse {path_label}: {exc}") from exc
 
     if not isinstance(parsed, dict):
         raise PatchError(f"{path_label} must contain a JSON object at top level")
 
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
     n = len(raw)
     pos = _skip_ws(raw, 0)
     if pos >= n or raw[pos] != "{":
@@ -123,7 +164,9 @@ def parse_top_level_object(raw: str, path_label: str) -> Tuple[Dict[str, Any], L
             raise PatchError(f"Expected string key at offset {pos} in {path_label}")
         try:
             key, key_end = decoder.raw_decode(raw, pos)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            if isinstance(exc, PatchError):
+                raise
             raise PatchError(f"Cannot decode key in {path_label}: {exc}") from exc
         key_start = pos
 
@@ -135,7 +178,9 @@ def parse_top_level_object(raw: str, path_label: str) -> Tuple[Dict[str, Any], L
         val_start = pos
         try:
             _, val_end = decoder.raw_decode(raw, val_start)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            if isinstance(exc, PatchError):
+                raise
             raise PatchError(f"Cannot decode value for {key!r} in {path_label}: {exc}") from exc
 
         pos = _skip_ws(raw, val_end)
@@ -180,8 +225,10 @@ def _is_multiline_object(raw: str, open_brace: int, close_brace: int) -> bool:
 
 def _verify_json_invariant(patched: str, expected: Dict[str, Any], path_label: str) -> None:
     try:
-        parsed_after = json.loads(patched)
-    except json.JSONDecodeError as exc:
+        parsed_after = json.loads(patched, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, PatchError):
+            raise
         raise PatchError(f"Internal error: patched {path_label} is not valid JSON: {exc}") from exc
     if not isinstance(parsed_after, dict):
         raise PatchError(f"Internal error: patched {path_label} is not a JSON object")
@@ -195,8 +242,11 @@ def json_values_equal(left: Any, right: Any) -> bool:
 
 def patch_json_set_key(raw: str, key: str, value: Any, path_label: str) -> str:
     """Set top-level `key` to `value` via minimal text splice, preserving all other bytes."""
-    encoded_key = json.dumps(key, ensure_ascii=False)
-    encoded_val = json.dumps(value, ensure_ascii=False)
+    try:
+        encoded_key = json.dumps(key, ensure_ascii=False)
+        encoded_val = json.dumps(value, ensure_ascii=False)
+    except (ValueError, TypeError) as exc:
+        raise PatchError(f"Cannot serialize value for {key!r} in {path_label}: {exc}") from exc
     if raw.strip() == "":
         patched = f"{{\n  {encoded_key}: {encoded_val}\n}}\n"
         _verify_json_invariant(patched, {key: value}, path_label)
@@ -294,38 +344,145 @@ def apply_managed_settings_to_text(raw: str, path_label: str) -> str:
     return patched
 
 
-def extract_codegraph_block(text: str) -> Optional[str]:
-    if text.count(CODEGRAPH_START_MARKER) != 1 or text.count(CODEGRAPH_END_MARKER) != 1:
+def _extract_marked_block(text: str, start_marker: str, end_marker: str) -> Optional[str]:
+    if text.count(start_marker) != 1 or text.count(end_marker) != 1:
         return None
-    start = text.find(CODEGRAPH_START_MARKER)
-    end = text.find(CODEGRAPH_END_MARKER)
+    start = text.find(start_marker)
+    end = text.find(end_marker)
     if start == -1 or end == -1 or start >= end:
         return None
-    return text[start : end + len(CODEGRAPH_END_MARKER)]
+    return text[start : end + len(end_marker)]
 
 
-def merge_codegraph_block(template_bytes: bytes, existing_bytes: bytes) -> bytes:
+def extract_codemap_block(text: str) -> Optional[str]:
+    return _extract_marked_block(text, CODEMAP_START_MARKER, CODEMAP_END_MARKER)
+
+
+def extract_codegraph_block(text: str) -> Optional[str]:
+    return _extract_marked_block(text, LEGACY_CODEGRAPH_START_MARKER, LEGACY_CODEGRAPH_END_MARKER)
+
+
+def format_claude_dir_display(claude_dir: Path) -> str:
+    default_dir = (Path.home() / ".claude").resolve()
+    if claude_dir == default_dir:
+        return "~/.claude"
     try:
-        template_text = template_bytes.decode("utf-8")
-        existing_text = existing_bytes.decode("utf-8")
+        rel = claude_dir.relative_to(Path.home().resolve())
+        return f"~/{rel.as_posix()}"
+    except ValueError:
+        return str(claude_dir)
+
+
+def render_source_bytes(key: str, raw_bytes: bytes, claude_dir: Path) -> bytes:
+    if key != CLAUDE_MD_KEY:
+        return raw_bytes
+    display = format_claude_dir_display(claude_dir)
+    if display == "~/.claude":
+        return raw_bytes
+    try:
+        text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        return template_bytes
-    template_block = extract_codegraph_block(template_text)
-    existing_block = extract_codegraph_block(existing_text)
-    if template_block is None or existing_block is None:
-        return template_bytes
-    return template_text.replace(template_block, existing_block, 1).encode("utf-8")
+        return raw_bytes
+    text = text.replace("~/.claude/rules/", f"{display}/rules/")
+    codemap_cmd = f"{display}/bin/codemap"
+    if any(ch.isspace() for ch in display):
+        if display.startswith("~/"):
+            codemap_cmd = "~/" + shlex.quote(f"{display[2:]}/bin/codemap")
+        else:
+            codemap_cmd = shlex.quote(codemap_cmd)
+    text = text.replace("~/.claude/bin/codemap", codemap_cmd)
+    return text.encode("utf-8")
 
 
-def has_custom_codegraph_block(existing_bytes: bytes, template_bytes: bytes) -> bool:
+def codemap_block_hash(data: bytes) -> Optional[str]:
     try:
-        existing_text = existing_bytes.decode("utf-8")
-        template_text = template_bytes.decode("utf-8")
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    block = extract_codemap_block(text)
+    if block is None:
+        return None
+    return sha256_bytes(block.replace("\r\n", "\n").encode("utf-8"))
+
+
+def known_codemap_block_hashes(state: Optional[Dict[str, Any]], template_bytes: bytes) -> set:
+    hashes = set()
+    tpl_hash = codemap_block_hash(template_bytes)
+    if tpl_hash:
+        hashes.add(tpl_hash)
+    if state:
+        entry = state.get("files", {}).get(CLAUDE_MD_KEY)
+        if isinstance(entry, dict):
+            for field_name in ("codemapBlockSha256", "previousCodemapBlockSha256"):
+                val = entry.get(field_name)
+                if isinstance(val, str) and val:
+                    hashes.add(val)
+    return hashes
+
+
+def has_malformed_codemap_markers(data: bytes) -> bool:
+    try:
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    existing_block = extract_codegraph_block(existing_text)
-    template_block = extract_codegraph_block(template_text)
-    return existing_block is not None and template_block is not None and existing_block != template_block
+    markers = (
+        CODEMAP_START_MARKER,
+        CODEMAP_END_MARKER,
+        LEGACY_CODEGRAPH_START_MARKER,
+        LEGACY_CODEGRAPH_END_MARKER,
+    )
+    if not any(m in text for m in markers):
+        return False
+    return extract_codemap_block(text) is None and extract_codegraph_block(text) is None
+
+
+def merge_preserved_block(
+    template_bytes: bytes, existing_bytes: bytes, state: Optional[Dict[str, Any]] = None
+) -> bytes:
+    try:
+        template_text = template_bytes.decode("utf-8")
+        existing_text = existing_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return template_bytes
+    template_block = extract_codemap_block(template_text)
+    if template_block is None:
+        return template_bytes
+    existing_codemap = extract_codemap_block(existing_text)
+    if existing_codemap is not None:
+        if has_custom_preserved_block(existing_bytes, template_bytes, state):
+            return template_text.replace(template_block, existing_codemap, 1).encode("utf-8")
+        return template_bytes
+    existing_legacy = extract_codegraph_block(existing_text)
+    if existing_legacy is not None and existing_legacy.replace("\r\n", "\n") != LEGACY_CODEGRAPH_PLACEHOLDER:
+        inner = existing_legacy[len(LEGACY_CODEGRAPH_START_MARKER) : -len(LEGACY_CODEGRAPH_END_MARKER)]
+        migrated_block = f"{CODEMAP_START_MARKER}{inner}{CODEMAP_END_MARKER}"
+        return template_text.replace(template_block, migrated_block, 1).encode("utf-8")
+    return template_bytes
+
+
+def has_custom_preserved_block(
+    existing_bytes: bytes, template_bytes: bytes, state: Optional[Dict[str, Any]] = None
+) -> bool:
+    try:
+        existing_text = existing_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    existing_codemap = extract_codemap_block(existing_text)
+    if existing_codemap is not None:
+        existing_block_hash = sha256_bytes(existing_codemap.replace("\r\n", "\n").encode("utf-8"))
+        return existing_block_hash not in known_codemap_block_hashes(state, template_bytes)
+    existing_legacy = extract_codegraph_block(existing_text)
+    if existing_legacy is not None:
+        return existing_legacy.replace("\r\n", "\n") != LEGACY_CODEGRAPH_PLACEHOLDER
+    return False
+
+
+def _needs_executable_fix(key: str, dest: Path) -> bool:
+    expected_mode = FILE_MODES.get(key, 0o644)
+    if not (expected_mode & 0o111):
+        return False
+    st_mode = stat.S_IMODE(os.lstat(dest).st_mode)
+    return (st_mode & 0o111) == 0 or not os.access(dest, os.X_OK)
 
 
 def ownership_hash(key: str, data: bytes) -> str:
@@ -334,10 +491,18 @@ def ownership_hash(key: str, data: bytes) -> str:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             return sha256_bytes(data)
-        block = extract_codegraph_block(text)
-        if block is not None:
+        codemap_block = extract_codemap_block(text)
+        if codemap_block is not None:
             normalized = text.replace(
-                block, f"{CODEGRAPH_START_MARKER}\n<preserved>\n{CODEGRAPH_END_MARKER}", 1
+                codemap_block, f"{CODEMAP_START_MARKER}\n<preserved>\n{CODEMAP_END_MARKER}", 1
+            )
+            return sha256_bytes(normalized.encode("utf-8"))
+        legacy_block = extract_codegraph_block(text)
+        if legacy_block is not None:
+            normalized = text.replace(
+                legacy_block,
+                f"{LEGACY_CODEGRAPH_START_MARKER}\n<preserved>\n{LEGACY_CODEGRAPH_END_MARKER}",
+                1,
             )
             return sha256_bytes(normalized.encode("utf-8"))
     return sha256_bytes(data)
@@ -360,6 +525,78 @@ def read_bytes_or_none(path: Path) -> Optional[bytes]:
     return path.read_bytes()
 
 
+def find_symlink_parent(dest: Path, root: Path) -> Optional[Path]:
+    """Return the first symlinked directory component strictly inside root above dest."""
+    try:
+        rel = dest.relative_to(root)
+    except ValueError:
+        return None
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if os.path.islink(cur):
+            return cur
+    return None
+
+
+def is_same_as_source(dest: Path, src_path: Path) -> bool:
+    try:
+        if dest.resolve() == src_path.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        if os.path.lexists(dest) and os.path.exists(dest) and os.path.exists(src_path):
+            return os.path.samefile(dest, src_path)
+    except OSError:
+        pass
+    return False
+
+
+def _validate_rel_dest(claude_dir: Path, rel_dest_str: str) -> Optional[Path]:
+    rel = Path(rel_dest_str)
+    if not rel_dest_str or rel.is_absolute() or ".." in rel.parts:
+        return None
+    candidate = claude_dir / rel
+    try:
+        candidate.relative_to(claude_dir)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _resolve_backup_path(claude_dir: Path, raw_backup: Optional[str]) -> Optional[Path]:
+    if not raw_backup:
+        return None
+    p = Path(raw_backup)
+    if p.is_absolute():
+        return p
+    return claude_dir / p
+
+
+def _codemap_cache_dir() -> Path:
+    override = os.environ.get("CLAUDE_CODEMAP_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return base / "claude-codemap"
+
+
+def _compute_file_mode(key: str, dest: Path, is_symlink: bool) -> int:
+    if is_symlink or not os.path.lexists(dest):
+        return FILE_MODES.get(key, 0o644)
+    cur_mode = stat.S_IMODE(os.lstat(dest).st_mode)
+    if key in FILE_MODES and (FILE_MODES[key] & 0o111):
+        exec_bits = 0o100
+        if cur_mode & 0o040:
+            exec_bits |= 0o010
+        if cur_mode & 0o004:
+            exec_bits |= 0o001
+        return cur_mode | exec_bits
+    return cur_mode
+
+
 def atomic_write_bytes(target: Path, data: bytes, mode: Optional[int] = None) -> None:
     """Atomically write bytes to target, preserving permissions if it already exists."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -369,21 +606,52 @@ def atomic_write_bytes(target: Path, data: bytes, mode: Optional[int] = None) ->
         else:
             mode = 0o644
 
-    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    tmp_path: Optional[Path] = None
     try:
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.chmod(tmp, mode)
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_symlink(target: Path, link_target: str) -> None:
+    """Atomically create or replace a symlink at target."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        for attempt in range(100):
+            candidate = target.parent / f".{target.name}.{os.getpid()}.{attempt}.tmp"
+            try:
+                os.symlink(link_target, candidate)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_path is None:
+            raise PatchError(f"Could not create temporary symlink in {target.parent}")
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         raise
 
 
@@ -393,10 +661,27 @@ def resolve_settings_target(settings_path: Path) -> Path:
         if not os.path.exists(settings_path):
             link_dest = os.readlink(settings_path)
             raise PatchError(f"{settings_path} is a broken symlink -> {link_dest}")
-        return Path(os.path.realpath(settings_path))
-    if settings_path.is_dir():
+        target = Path(os.path.realpath(settings_path))
+    else:
+        target = settings_path
+    if target.is_dir():
         raise PatchError(f"Expected a file at {settings_path}, but found a directory")
-    return settings_path
+    return target
+
+
+def check_writable_dir(directory: Path, manual_hint: Optional[str] = None) -> None:
+    """Preflight writeability for a directory (or its nearest existing ancestor)."""
+    cur = directory
+    while not os.path.lexists(cur):
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if not cur.is_dir() or not os.access(cur, os.W_OK):
+        msg = f"Directory {cur} is not writable."
+        if manual_hint:
+            msg += f"\nAdd manually:\n  {manual_hint}"
+        raise PatchError(msg)
 
 
 def check_writable_path(path: Path, manual_hint: Optional[str] = None) -> None:
@@ -409,39 +694,60 @@ def check_writable_path(path: Path, manual_hint: Optional[str] = None) -> None:
             if manual_hint:
                 msg += f"\nAdd manually:\n  {manual_hint}"
             raise PatchError(msg)
-        if not os.access(path.parent, os.W_OK):
-            msg = f"Directory {path.parent} is not writable."
-            if manual_hint:
-                msg += f"\nAdd manually:\n  {manual_hint}"
-            raise PatchError(msg)
+        check_writable_dir(path.parent, manual_hint=manual_hint)
         return
 
-    cur = path.parent
-    while not cur.exists():
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    if not cur.is_dir() or not os.access(cur, os.W_OK):
-        msg = f"Directory {cur} is not writable."
-        if manual_hint:
-            msg += f"\nAdd manually:\n  {manual_hint}"
-        raise PatchError(msg)
+    check_writable_dir(path.parent, manual_hint=manual_hint)
 
 
-def make_backup(path: Path, backup_dir: Path) -> Path:
+def make_backup(path: Path, backup_dir: Path, key: str = "") -> Path:
+    if os.path.islink(backup_dir):
+        raise PatchError(
+            f"Backup path {backup_dir} is a symlink (-> {os.readlink(backup_dir)}); refusing to write backups"
+        )
     if os.path.lexists(backup_dir) and not backup_dir.is_dir():
         raise PatchError(f"Backup path {backup_dir} exists and is not a directory")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    existed = backup_dir.exists()
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed:
+        os.chmod(backup_dir, 0o700)
     ts = time.strftime("%Y%m%d-%H%M%S")
-    dst = backup_dir / f"{path.name}.{ts}.{os.getpid()}.bak"
-    shutil.copy2(path, dst)
-    return dst
+    safe_key = "".join(c if (c.isalnum() or c in "-_") else "_" for c in key)
+    stem = f"{path.name}.{safe_key}.{ts}.{os.getpid()}" if safe_key else f"{path.name}.{ts}.{os.getpid()}"
+    data = path.read_bytes()
+    for seq in range(1000):
+        name = f"{stem}.bak" if seq == 0 else f"{stem}.{seq}.bak"
+        dst = backup_dir / name
+        try:
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+        return dst
+    raise PatchError(f"Could not allocate unique backup name in {backup_dir}")
 
 
 def check_backup_dir(backup_dir: Path) -> None:
-    if os.path.lexists(backup_dir) and not backup_dir.is_dir():
-        raise PatchError(f"Backup path {backup_dir} exists and is not a directory")
+    if os.path.islink(backup_dir):
+        raise PatchError(
+            f"Backup path {backup_dir} is a symlink (-> {os.readlink(backup_dir)}); refusing to write backups"
+        )
+    if os.path.lexists(backup_dir):
+        if not backup_dir.is_dir():
+            raise PatchError(f"Backup path {backup_dir} exists and is not a directory")
+        check_writable_dir(backup_dir)
+    else:
+        check_writable_dir(backup_dir.parent)
 
 
 def known_hashes_for(state: Optional[Dict[str, Any]], key: str) -> set:
@@ -461,17 +767,31 @@ def load_state(state_path: Path) -> Tuple[Optional[Dict[str, Any]], bool]:
         raise PatchError(f"State path {state_path} is a directory; remove or move it first")
     try:
         raw = state_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(raw, parse_constant=_reject_json_constant)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, PatchError):
+            raise
         raise PatchError(f"Corrupt state file {state_path}: {exc}. Inspect or delete it before retrying.") from exc
 
     if not isinstance(data, dict):
         raise PatchError(f"Corrupt state file {state_path}: expected a JSON object.")
 
-    if data.get("version") == 2:
+    if "version" in data:
+        version = data.get("version")
+        if type(version) is not int or version != 2:
+            raise PatchError(f"Unsupported state version {version!r} in {state_path}; upgrade ./install first.")
         files = data.get("files")
         if not isinstance(files, dict) or not all(isinstance(v, dict) for v in files.values()):
             raise PatchError(f"Corrupt state file {state_path}: 'files' must be an object of objects.")
+        for fkey, fentry in files.items():
+            for opt_str_field in ("backup", "backupSymlinkTarget", "backupSha256", "codemapBlockSha256", "previousCodemapBlockSha256"):
+                val = fentry.get(opt_str_field)
+                if val is not None and not isinstance(val, str):
+                    raise PatchError(f"Corrupt state file {state_path}: files.{fkey}.{opt_str_field} must be a string or null.")
+            if "relDest" in fentry and not isinstance(fentry["relDest"], str):
+                raise PatchError(f"Corrupt state file {state_path}: files.{fkey}.relDest must be a string.")
+            if "backupMode" in fentry and fentry["backupMode"] is not None and type(fentry["backupMode"]) is not int:
+                raise PatchError(f"Corrupt state file {state_path}: files.{fkey}.backupMode must be an integer or null.")
         settings = data.get("settings")
         if settings is None:
             data["settings"] = {
@@ -485,7 +805,16 @@ def load_state(state_path: Path) -> Tuple[Optional[Dict[str, Any]], bool]:
             raise PatchError(f"Corrupt state file {state_path}: 'settings' must be an object of objects.")
         return data, False
 
-    v1_backups = data.get("backups") if isinstance(data.get("backups"), dict) else {}
+    if not any(k in data for k in V1_STATE_KEYS):
+        raise PatchError(f"Corrupt state file {state_path}: unrecognized format (missing version and v1 keys).")
+
+    raw_backups = data.get("backups")
+    if raw_backups is not None and not isinstance(raw_backups, dict):
+        raise PatchError(f"Corrupt state file {state_path}: 'backups' must be an object.")
+    v1_backups = raw_backups if isinstance(raw_backups, dict) else {}
+    for bkey, bval in v1_backups.items():
+        if bval is not None and not isinstance(bval, str):
+            raise PatchError(f"Corrupt state file {state_path}: backups.{bkey} must be a string or null.")
     installed_style = data.get("installedStyleName", STYLE_NAME)
     had_output_style = bool(data.get("hadOutputStyle", False))
     prev_output_style = data.get("previousOutputStyle", None)
@@ -541,10 +870,16 @@ class FileAction:
     dest: Path
     kind: str  # create, update, adopt, noop, conflict, remove, restore, keep_unmanaged
     src_bytes: Optional[bytes] = None
+    template_bytes: Optional[bytes] = None
     existing_bytes: Optional[bytes] = None
     backup_to_restore: Optional[Path] = None
+    backup_mode_to_restore: Optional[int] = None
+    symlink_target_to_restore: Optional[str] = None
+    existing_symlink_target: Optional[str] = None
+    rel_dest: str = ""
     needs_backup: bool = False
     is_symlink: bool = False
+    dropped_key: bool = False
     reason: str = ""
 
 
@@ -578,6 +913,10 @@ class Plan:
 
 
 def build_install_plan(claude_dir: Path, force: bool) -> Plan:
+    claude_dir = claude_dir.expanduser().resolve()
+    if claude_dir == SCRIPT_DIR.resolve():
+        raise PatchError(f"Refusing to run against this repository directory ({claude_dir}) as --claude-dir")
+
     state_path = claude_dir / STATE_FILENAME
     backup_dir = claude_dir / "backups"
     state, state_was_v1 = load_state(state_path)
@@ -594,14 +933,24 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
     for key, src_path in SRC_FILES.items():
         if not src_path.is_file():
             raise PatchError(f"Source file missing: {src_path}")
-        src_bytes = src_path.read_bytes()
+        src_bytes = render_source_bytes(key, src_path.read_bytes(), claude_dir)
         src_hash = ownership_hash(key, src_bytes)
+        rel_dest = str(REL_DESTS[key])
         dest = claude_dir / REL_DESTS[key]
+
+        if is_same_as_source(dest, src_path):
+            raise PatchError(f"Refusing to overwrite source file {src_path} via {dest}")
+        sym_parent = find_symlink_parent(dest, claude_dir)
+        if sym_parent is not None:
+            raise PatchError(
+                f"Refusing to modify {dest}: parent directory {sym_parent} is a symlink (-> {os.readlink(sym_parent)})"
+            )
 
         if os.path.lexists(dest) and dest.is_dir() and not os.path.islink(dest):
             raise PatchError(f"Cannot install {dest}: destination is a directory")
 
         is_sym = os.path.islink(dest)
+        sym_target = os.readlink(dest) if is_sym else None
         known_hashes = known_hashes_for(state, key)
         recorded_hash = None
         if state and isinstance(state.get("files", {}).get(key), dict):
@@ -609,23 +958,56 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
 
         if not os.path.lexists(dest):
             check_writable_path(dest)
-            plan.file_actions.append(FileAction(key=key, dest=dest, kind="create", src_bytes=src_bytes))
+            plan.file_actions.append(
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="create",
+                    src_bytes=src_bytes,
+                    template_bytes=src_bytes,
+                    rel_dest=rel_dest,
+                )
+            )
             continue
 
         if is_sym:
             existing_bytes = dest.read_bytes() if dest.is_file() else None
             if force:
-                check_writable_path(dest.parent / ".probe_placeholder")
+                check_writable_dir(dest.parent)
+                target_bytes = (
+                    merge_preserved_block(src_bytes, existing_bytes, state)
+                    if key == CLAUDE_MD_KEY and existing_bytes is not None
+                    else src_bytes
+                )
+                preserved_cm = (
+                    key == CLAUDE_MD_KEY
+                    and existing_bytes is not None
+                    and has_custom_preserved_block(existing_bytes, src_bytes, state)
+                )
+                malformed_cm = (
+                    key == CLAUDE_MD_KEY
+                    and existing_bytes is not None
+                    and has_malformed_codemap_markers(existing_bytes)
+                )
+                if preserved_cm:
+                    reason = "replacing symlink (--force; preserving custom Codemap section)"
+                elif malformed_cm:
+                    reason = "replacing symlink (--force; malformed Codemap markers — block will not be preserved)"
+                else:
+                    reason = "replacing symlink (--force)"
                 plan.file_actions.append(
                     FileAction(
                         key=key,
                         dest=dest,
                         kind="update",
-                        src_bytes=src_bytes,
+                        src_bytes=target_bytes,
+                        template_bytes=src_bytes,
                         existing_bytes=existing_bytes,
+                        existing_symlink_target=sym_target,
+                        rel_dest=rel_dest,
                         needs_backup=existing_bytes is not None,
                         is_symlink=True,
-                        reason="replacing symlink (--force)",
+                        reason=reason,
                     )
                 )
             else:
@@ -635,12 +1017,15 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
                         dest=dest,
                         kind="conflict",
                         src_bytes=src_bytes,
+                        template_bytes=src_bytes,
                         existing_bytes=existing_bytes,
+                        existing_symlink_target=sym_target,
+                        rel_dest=rel_dest,
                         is_symlink=True,
-                        reason=f"{dest} is a symlink (-> {os.readlink(dest)}); pass --force to replace",
+                        reason=f"{dest} is a symlink (-> {sym_target}); pass --force to replace",
                     )
                 )
-                plan.conflicts.append(f"{dest} is a symlink (-> {os.readlink(dest)})")
+                plan.conflicts.append(f"{dest} is a symlink (-> {sym_target})")
             continue
 
         existing_bytes = dest.read_bytes()
@@ -648,20 +1033,63 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
 
         if existing_hash in known_hashes:
             if existing_hash == src_hash and existing_hash == recorded_hash:
-                plan.file_actions.append(
-                    FileAction(key=key, dest=dest, kind="noop", src_bytes=src_bytes, existing_bytes=existing_bytes)
-                )
-            else:
-                check_writable_path(dest)
-                target_bytes = (
-                    merge_codegraph_block(src_bytes, existing_bytes)
+                merged_cm = (
+                    merge_preserved_block(src_bytes, existing_bytes, state)
                     if key == CLAUDE_MD_KEY
                     else src_bytes
                 )
+                if key == CLAUDE_MD_KEY and merged_cm != existing_bytes:
+                    check_writable_path(dest)
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="update",
+                            src_bytes=merged_cm,
+                            template_bytes=src_bytes,
+                            existing_bytes=existing_bytes,
+                            rel_dest=rel_dest,
+                            reason="updating default Codemap section",
+                        )
+                    )
+                elif _needs_executable_fix(key, dest):
+                    check_writable_path(dest)
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="update",
+                            src_bytes=merged_cm,
+                            template_bytes=src_bytes,
+                            existing_bytes=existing_bytes,
+                            rel_dest=rel_dest,
+                            reason="restoring executable permissions",
+                        )
+                    )
+                else:
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="noop",
+                            src_bytes=merged_cm,
+                            template_bytes=src_bytes,
+                            existing_bytes=existing_bytes,
+                            rel_dest=rel_dest,
+                        )
+                    )
+            else:
+                check_writable_path(dest)
+                target_bytes = (
+                    merge_preserved_block(src_bytes, existing_bytes, state)
+                    if key == CLAUDE_MD_KEY
+                    else src_bytes
+                )
+                preserved_cm = key == CLAUDE_MD_KEY and has_custom_preserved_block(existing_bytes, src_bytes, state)
                 reason = (
-                    "preserving custom CodeGraph section"
-                    if key == CLAUDE_MD_KEY and has_custom_codegraph_block(existing_bytes, src_bytes)
-                    else ""
+                    "preserving custom Codemap section"
+                    if preserved_cm
+                    else ("updating default Codemap section" if key == CLAUDE_MD_KEY and target_bytes != existing_bytes else "")
                 )
                 plan.file_actions.append(
                     FileAction(
@@ -669,23 +1097,14 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
                         dest=dest,
                         kind="update",
                         src_bytes=target_bytes,
+                        template_bytes=src_bytes,
                         existing_bytes=existing_bytes,
+                        rel_dest=rel_dest,
                         reason=reason,
                     )
                 )
         elif existing_hash == src_hash:
-            plan.file_actions.append(
-                FileAction(
-                    key=key,
-                    dest=dest,
-                    kind="adopt",
-                    src_bytes=src_bytes,
-                    existing_bytes=existing_bytes,
-                    reason="matches repo; recording ownership",
-                )
-            )
-        else:
-            if force:
+            if _needs_executable_fix(key, dest):
                 check_writable_path(dest)
                 plan.file_actions.append(
                     FileAction(
@@ -693,9 +1112,52 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
                         dest=dest,
                         kind="update",
                         src_bytes=src_bytes,
+                        template_bytes=src_bytes,
                         existing_bytes=existing_bytes,
+                        rel_dest=rel_dest,
+                        reason="matches repo; restoring executable permissions",
+                    )
+                )
+            else:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="adopt",
+                        src_bytes=src_bytes,
+                        template_bytes=src_bytes,
+                        existing_bytes=existing_bytes,
+                        rel_dest=rel_dest,
+                        reason="matches repo; recording ownership",
+                    )
+                )
+        else:
+            if force:
+                check_writable_path(dest)
+                target_bytes = (
+                    merge_preserved_block(src_bytes, existing_bytes, state)
+                    if key == CLAUDE_MD_KEY
+                    else src_bytes
+                )
+                preserved_cm = key == CLAUDE_MD_KEY and has_custom_preserved_block(existing_bytes, src_bytes, state)
+                malformed_cm = key == CLAUDE_MD_KEY and has_malformed_codemap_markers(existing_bytes)
+                if preserved_cm:
+                    reason = "overwriting local changes (--force, backup first; preserving custom Codemap section)"
+                elif malformed_cm:
+                    reason = "overwriting local changes (--force, backup first; malformed Codemap markers — block will not be preserved)"
+                else:
+                    reason = "overwriting local changes (--force, backup first)"
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="update",
+                        src_bytes=target_bytes,
+                        template_bytes=src_bytes,
+                        existing_bytes=existing_bytes,
+                        rel_dest=rel_dest,
                         needs_backup=True,
-                        reason="overwriting local changes (--force, backup first)",
+                        reason=reason,
                     )
                 )
             else:
@@ -706,11 +1168,99 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
                         dest=dest,
                         kind="conflict",
                         src_bytes=src_bytes,
+                        template_bytes=src_bytes,
                         existing_bytes=existing_bytes,
+                        rel_dest=rel_dest,
                         reason=f"{dest} {why}; pass --force to back up and overwrite",
                     )
                 )
                 plan.conflicts.append(f"{dest} {why}")
+
+    if state:
+        for key, entry in state.get("files", {}).items():
+            if key in SRC_FILES or not isinstance(entry, dict):
+                continue
+            rel_dest_str = entry.get("relDest")
+            if not rel_dest_str:
+                continue
+            dest = _validate_rel_dest(claude_dir, rel_dest_str)
+            if dest is None:
+                continue
+            sym_parent = find_symlink_parent(dest, claude_dir)
+            if sym_parent is not None:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="conflict",
+                        rel_dest=rel_dest_str,
+                        dropped_key=True,
+                        reason=f"Cannot clean up retired file {dest}: parent directory {sym_parent} is a symlink",
+                    )
+                )
+                plan.conflicts.append(f"{dest} parent directory is a symlink")
+                continue
+            if not os.path.lexists(dest) or os.path.islink(dest) or dest.is_dir():
+                continue
+            existing_bytes = dest.read_bytes()
+            existing_hash = ownership_hash(key, existing_bytes)
+            known_hashes = known_hashes_for(state, key)
+            backup_path = _resolve_backup_path(claude_dir, entry.get("backup"))
+            sym_restore = entry.get("backupSymlinkTarget")
+            if existing_hash in known_hashes:
+                check_writable_path(dest)
+                if sym_restore is not None:
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="restore",
+                            existing_bytes=existing_bytes,
+                            symlink_target_to_restore=sym_restore,
+                            rel_dest=rel_dest_str,
+                            dropped_key=True,
+                            reason="retired from release; restoring original symlink",
+                        )
+                    )
+                elif backup_path is not None and backup_path.is_file():
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="restore",
+                            existing_bytes=existing_bytes,
+                            backup_to_restore=backup_path,
+                            backup_mode_to_restore=entry.get("backupMode"),
+                            rel_dest=rel_dest_str,
+                            dropped_key=True,
+                            reason="retired from release; restoring original file",
+                        )
+                    )
+                elif entry.get("backup"):
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="conflict",
+                            existing_bytes=existing_bytes,
+                            rel_dest=rel_dest_str,
+                            dropped_key=True,
+                            reason=f"retired file {dest} has missing original backup ({entry['backup']}); keeping",
+                        )
+                    )
+                    plan.conflicts.append(f"{dest} original backup missing")
+                else:
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="remove",
+                            existing_bytes=existing_bytes,
+                            rel_dest=rel_dest_str,
+                            dropped_key=True,
+                            reason="retired from release",
+                        )
+                    )
 
     settings_path = claude_dir / "settings.json"
     target_path = resolve_settings_target(settings_path)
@@ -779,6 +1329,10 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
 
 
 def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
+    claude_dir = claude_dir.expanduser().resolve()
+    if claude_dir == SCRIPT_DIR.resolve():
+        raise PatchError(f"Refusing to run against this repository directory ({claude_dir}) as --claude-dir")
+
     state_path = claude_dir / STATE_FILENAME
     backup_dir = claude_dir / "backups"
     state, state_was_v1 = load_state(state_path)
@@ -913,32 +1467,189 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
             reason="settings.json not found",
         )
 
-    # Plan managed file removal / restoration using SHA-256 ownership
-    for key, src_path in SRC_FILES.items():
-        dest = claude_dir / REL_DESTS[key]
+    # Plan managed file removal / restoration using SHA-256 ownership (union of SRC_FILES and state)
+    state_files = state.get("files", {}) if state else {}
+    all_keys = list(dict.fromkeys([*SRC_FILES.keys(), *state_files.keys()]))
+    for key in all_keys:
+        entry = state_files.get(key) if isinstance(state_files.get(key), dict) else None
+        is_dropped = key not in SRC_FILES
+        src_path = SRC_FILES.get(key)
+        if key in REL_DESTS:
+            rel_dest_str = str(REL_DESTS[key])
+            dest = claude_dir / REL_DESTS[key]
+        else:
+            rel_dest_str = entry.get("relDest") if entry else None
+            if not rel_dest_str:
+                continue
+            validated = _validate_rel_dest(claude_dir, rel_dest_str)
+            if validated is None:
+                plan.conflicts.append(f"State entry {key!r} has invalid relDest {rel_dest_str!r}; keeping")
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=claude_dir / Path(rel_dest_str),
+                        kind="keep_unmanaged",
+                        rel_dest=rel_dest_str,
+                        dropped_key=True,
+                        reason=f"State entry {key!r} has invalid relDest {rel_dest_str!r}; keeping",
+                    )
+                )
+                continue
+            dest = validated
+
+        if src_path is not None and src_path.exists() and is_same_as_source(dest, src_path):
+            raise PatchError(f"Refusing to remove source file {src_path} via {dest}")
+
+        sym_parent = find_symlink_parent(dest, claude_dir)
+        if sym_parent is not None:
+            why = f"{dest} parent directory {sym_parent} is a symlink (-> {os.readlink(sym_parent)}); keeping"
+            plan.file_actions.append(
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="keep_unmanaged",
+                    rel_dest=rel_dest_str,
+                    dropped_key=is_dropped,
+                    reason=why,
+                )
+            )
+            plan.conflicts.append(why)
+            continue
+
+        backup_str = entry.get("backup") if entry else None
+        backup_sha = entry.get("backupSha256") if entry else None
+        backup_mode = entry.get("backupMode") if entry else None
+        backup_sym_target = entry.get("backupSymlinkTarget") if entry else None
+        backup_candidate = _resolve_backup_path(claude_dir, backup_str)
+        backup_path = backup_candidate if (backup_candidate is not None and backup_candidate.is_file()) else None
+        backup_missing = bool(backup_str) and backup_path is None and backup_sym_target is None
+
         if not os.path.lexists(dest):
-            plan.file_actions.append(FileAction(key=key, dest=dest, kind="noop", reason="not present"))
+            if backup_sym_target is not None:
+                check_writable_dir(dest.parent)
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="restore",
+                        symlink_target_to_restore=backup_sym_target,
+                        rel_dest=rel_dest_str,
+                        dropped_key=is_dropped,
+                        reason="destination missing; restoring original symlink",
+                    )
+                )
+            elif backup_path is not None:
+                check_writable_dir(dest.parent)
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="restore",
+                        backup_to_restore=backup_path,
+                        backup_mode_to_restore=backup_mode,
+                        rel_dest=rel_dest_str,
+                        dropped_key=is_dropped,
+                        reason="destination missing; restoring original file",
+                    )
+                )
+            elif backup_missing and not force:
+                why = f"{dest} missing and original backup ({backup_str}) is missing; keeping state"
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="keep_unmanaged",
+                        rel_dest=rel_dest_str,
+                        dropped_key=is_dropped,
+                        reason=why,
+                    )
+                )
+                plan.conflicts.append(why)
+            else:
+                plan.file_actions.append(
+                    FileAction(key=key, dest=dest, kind="noop", rel_dest=rel_dest_str, dropped_key=is_dropped, reason="not present")
+                )
             continue
 
         if dest.is_dir() and not os.path.islink(dest):
             plan.file_actions.append(
-                FileAction(key=key, dest=dest, kind="keep_unmanaged", reason=f"{dest} is a directory; leaving untouched")
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="keep_unmanaged",
+                    rel_dest=rel_dest_str,
+                    dropped_key=is_dropped,
+                    reason=f"{dest} is a directory; leaving untouched",
+                )
             )
             plan.conflicts.append(f"{dest} is a directory")
             continue
 
         is_sym = os.path.islink(dest)
+        sym_target = os.readlink(dest) if is_sym else None
         existing_bytes = dest.read_bytes() if (not is_sym or dest.is_file()) else None
         existing_hash = ownership_hash(key, existing_bytes) if existing_bytes is not None else None
-        src_bytes = src_path.read_bytes() if src_path.is_file() else None
+        src_bytes = (
+            render_source_bytes(key, src_path.read_bytes(), claude_dir)
+            if (src_path is not None and src_path.is_file())
+            else None
+        )
         src_hash = ownership_hash(key, src_bytes) if src_bytes is not None else None
 
-        entry = state.get("files", {}).get(key) if state else None
+        # Interrupted uninstall idempotency: destination already matches the original backup/symlink
+        if backup_sym_target is not None and is_sym and sym_target == backup_sym_target:
+            plan.file_actions.append(
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="noop",
+                    existing_bytes=existing_bytes,
+                    existing_symlink_target=sym_target,
+                    rel_dest=rel_dest_str,
+                    is_symlink=True,
+                    dropped_key=is_dropped,
+                    reason="original symlink already restored",
+                )
+            )
+            continue
+        if not is_sym and existing_bytes is not None:
+            raw_existing_sha = sha256_bytes(existing_bytes)
+            if (backup_sha and raw_existing_sha == backup_sha) or (
+                backup_path is not None and backup_path.read_bytes() == existing_bytes
+            ):
+                if not (src_hash is not None and existing_hash == src_hash):
+                    plan.file_actions.append(
+                        FileAction(
+                            key=key,
+                            dest=dest,
+                            kind="noop",
+                            existing_bytes=existing_bytes,
+                            rel_dest=rel_dest_str,
+                            dropped_key=is_dropped,
+                            reason="original file already restored",
+                        )
+                    )
+                    continue
+
+        if backup_missing and not force:
+            why = f"{dest} original backup ({backup_str}) is missing; keeping (pass --force to remove)"
+            plan.file_actions.append(
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="keep_unmanaged",
+                    existing_bytes=existing_bytes,
+                    existing_symlink_target=sym_target,
+                    rel_dest=rel_dest_str,
+                    is_symlink=is_sym,
+                    dropped_key=is_dropped,
+                    reason=why,
+                )
+            )
+            plan.conflicts.append(why)
+            continue
+
         known_hashes = known_hashes_for(state, key)
-        backup_str = entry.get("backup") if isinstance(entry, dict) else None
-        backup_path = Path(backup_str) if backup_str else None
-        if backup_path and not backup_path.is_file():
-            backup_path = None
 
         owned = False
         if not is_sym and existing_hash is not None:
@@ -947,16 +1658,28 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
             elif state_was_v1 and key in V1_FILE_KEYS and src_hash is not None and existing_hash == src_hash:
                 owned = True
 
-        custom_codegraph = (
+        custom_codemap = (
             key == CLAUDE_MD_KEY
             and existing_bytes is not None
             and src_bytes is not None
-            and has_custom_codegraph_block(existing_bytes, src_bytes)
+            and has_custom_preserved_block(existing_bytes, src_bytes, state)
         )
 
-        if owned and not custom_codegraph:
+        if owned and not custom_codemap:
             check_writable_path(dest)
-            if backup_path is not None:
+            if backup_sym_target is not None:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="restore",
+                        existing_bytes=existing_bytes,
+                        symlink_target_to_restore=backup_sym_target,
+                        rel_dest=rel_dest_str,
+                        dropped_key=is_dropped,
+                    )
+                )
+            elif backup_path is not None:
                 plan.file_actions.append(
                     FileAction(
                         key=key,
@@ -964,24 +1687,57 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
                         kind="restore",
                         existing_bytes=existing_bytes,
                         backup_to_restore=backup_path,
+                        backup_mode_to_restore=backup_mode,
+                        rel_dest=rel_dest_str,
+                        dropped_key=is_dropped,
                     )
                 )
             else:
                 plan.file_actions.append(
-                    FileAction(key=key, dest=dest, kind="remove", existing_bytes=existing_bytes)
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="remove",
+                        existing_bytes=existing_bytes,
+                        rel_dest=rel_dest_str,
+                        dropped_key=is_dropped,
+                    )
                 )
         elif force:
-            check_writable_path(dest if not is_sym else dest.parent / ".probe_placeholder")
-            if backup_path is not None:
+            if is_sym:
+                check_writable_dir(dest.parent)
+            else:
+                check_writable_path(dest)
+            if backup_sym_target is not None:
                 plan.file_actions.append(
                     FileAction(
                         key=key,
                         dest=dest,
                         kind="restore",
                         existing_bytes=existing_bytes,
-                        backup_to_restore=backup_path,
+                        existing_symlink_target=sym_target,
+                        symlink_target_to_restore=backup_sym_target,
+                        rel_dest=rel_dest_str,
                         needs_backup=existing_bytes is not None,
                         is_symlink=is_sym,
+                        dropped_key=is_dropped,
+                        reason="backing up local changes and restoring original symlink (--force)",
+                    )
+                )
+            elif backup_path is not None:
+                plan.file_actions.append(
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="restore",
+                        existing_bytes=existing_bytes,
+                        existing_symlink_target=sym_target,
+                        backup_to_restore=backup_path,
+                        backup_mode_to_restore=backup_mode,
+                        rel_dest=rel_dest_str,
+                        needs_backup=existing_bytes is not None,
+                        is_symlink=is_sym,
+                        dropped_key=is_dropped,
                         reason="backing up local changes and restoring original (--force)",
                     )
                 )
@@ -992,22 +1748,35 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
                         dest=dest,
                         kind="remove",
                         existing_bytes=existing_bytes,
+                        existing_symlink_target=sym_target,
+                        rel_dest=rel_dest_str,
                         needs_backup=existing_bytes is not None,
                         is_symlink=is_sym,
+                        dropped_key=is_dropped,
                         reason="backing up and removing (--force)",
                     )
                 )
         else:
             if is_sym:
                 why = f"{dest} is a symlink; keeping"
-            elif custom_codegraph:
-                why = f"{dest} has custom CodeGraph instructions; keeping (pass --force to back up and remove)"
+            elif custom_codemap:
+                why = f"{dest} has custom Codemap/CodeGraph instructions; keeping (pass --force to back up and remove)"
             elif state is None:
                 why = f"{dest} is not tracked by state; keeping (pass --force to back up and remove)"
             else:
                 why = f"{dest} has local edits; keeping (pass --force to back up and remove)"
             plan.file_actions.append(
-                FileAction(key=key, dest=dest, kind="keep_unmanaged", existing_bytes=existing_bytes, is_symlink=is_sym, reason=why)
+                FileAction(
+                    key=key,
+                    dest=dest,
+                    kind="keep_unmanaged",
+                    existing_bytes=existing_bytes,
+                    existing_symlink_target=sym_target,
+                    rel_dest=rel_dest_str,
+                    is_symlink=is_sym,
+                    dropped_key=is_dropped,
+                    reason=why,
+                )
             )
             plan.conflicts.append(why)
 
@@ -1043,16 +1812,21 @@ def plan_has_changes(plan: Plan) -> bool:
 def render_plan(plan: Plan) -> None:
     print(f"Target Claude dir: {plan.claude_dir}")
     for fa in plan.file_actions:
-        rel = str(REL_DESTS[fa.key])
+        rel = fa.rel_dest or (str(REL_DESTS[fa.key]) if fa.key in REL_DESTS else str(fa.dest))
         if fa.kind == "noop":
             print(f"  [ok]       {rel} (no change)")
         elif fa.kind == "adopt":
             print(f"  [adopt]    {rel} ({fa.reason})")
         elif fa.kind == "create":
-            print(f"  [create]   {rel}")
-            diff = unified_diff_text("", (fa.src_bytes or b"").decode("utf-8", errors="replace"), rel)
-            if diff:
-                print(diff, end="")
+            if fa.key.startswith("codemap-"):
+                line_count = len((fa.src_bytes or b"").splitlines())
+                mode_str = f"{FILE_MODES.get(fa.key, 0o644):04o}"
+                print(f"  [create]   {rel} ({line_count} lines, {mode_str})")
+            else:
+                print(f"  [create]   {rel}")
+                diff = unified_diff_text("", (fa.src_bytes or b"").decode("utf-8", errors="replace"), rel)
+                if diff:
+                    print(diff, end="")
         elif fa.kind == "update":
             note = f" ({fa.reason})" if fa.reason else ""
             print(f"  [update]   {rel}{note}")
@@ -1066,12 +1840,15 @@ def render_plan(plan: Plan) -> None:
             print(f"  [remove]   {rel}{note}")
         elif fa.kind == "restore":
             note = f" ({fa.reason})" if fa.reason else ""
-            print(f"  [restore]  {rel} <- {fa.backup_to_restore}{note}")
-            before = (fa.existing_bytes or b"").decode("utf-8", errors="replace")
-            after = fa.backup_to_restore.read_text(encoding="utf-8", errors="replace") if fa.backup_to_restore else ""
-            diff = unified_diff_text(before, after, rel)
-            if diff:
-                print(diff, end="")
+            if fa.symlink_target_to_restore is not None:
+                print(f"  [restore]  {rel} -> {fa.symlink_target_to_restore}{note}")
+            else:
+                print(f"  [restore]  {rel} <- {fa.backup_to_restore}{note}")
+                before = (fa.existing_bytes or b"").decode("utf-8", errors="replace")
+                after = fa.backup_to_restore.read_text(encoding="utf-8", errors="replace") if fa.backup_to_restore else ""
+                diff = unified_diff_text(before, after, rel)
+                if diff:
+                    print(diff, end="")
         elif fa.kind == "conflict":
             print(f"  [CONFLICT] {fa.reason}")
             if fa.existing_bytes is not None and fa.src_bytes is not None:
@@ -1132,6 +1909,8 @@ def verify_file_unchanged(fa: FileAction) -> None:
     """Abort if a managed destination file changed on disk between plan and apply."""
     if fa.is_symlink:
         if not os.path.islink(fa.dest):
+            raise PatchError(f"{fa.dest} changed on disk since planning; re-run to retry safely.")
+        if fa.existing_symlink_target is not None and os.readlink(fa.dest) != fa.existing_symlink_target:
             raise PatchError(f"{fa.dest} changed on disk since planning; re-run to retry safely.")
         cur = fa.dest.read_bytes() if fa.dest.is_file() else None
         if cur != fa.existing_bytes:
@@ -1213,7 +1992,7 @@ def apply_install(plan: Plan) -> None:
 
     # Verify files have not changed on disk since planning before making backups or writing.
     for fa in plan.file_actions:
-        if fa.kind in ("create", "update", "adopt"):
+        if fa.kind in ("create", "update", "adopt", "remove", "restore"):
             verify_file_unchanged(fa)
     if sa.kind in ("create", "patch"):
         verify_settings_unchanged(sa)
@@ -1225,39 +2004,80 @@ def apply_install(plan: Plan) -> None:
 
     prior_files = plan.existing_state.get("files", {}) if plan.existing_state else {}
     for fa in plan.file_actions:
+        if fa.dropped_key:
+            continue
         was_tracked = fa.key in prior_files
         entry = next_state.setdefault("files", {}).setdefault(
             fa.key, {"sha256": None, "previousSha256": None, "backup": None}
         )
+        if fa.rel_dest:
+            entry["relDest"] = fa.rel_dest
+        if fa.is_symlink and not was_tracked and not entry.get("backupSymlinkTarget"):
+            sym_target = fa.existing_symlink_target if fa.existing_symlink_target is not None else os.readlink(fa.dest)
+            entry["backupSymlinkTarget"] = sym_target
         if fa.needs_backup and fa.existing_bytes is not None:
+            orig_mode = stat.S_IMODE(os.lstat(fa.dest).st_mode) if not fa.is_symlink else None
             bak_src = Path(os.path.realpath(fa.dest)) if fa.is_symlink else fa.dest
-            bak = make_backup(bak_src, plan.backup_dir)
+            bak = make_backup(bak_src, plan.backup_dir, key=fa.key)
             print(f"Backed up {fa.dest} -> {bak}")
             # Only register as "user's original to restore on uninstall" if this file was never tracked by us.
-            if not was_tracked and not entry.get("backup"):
-                entry["backup"] = str(bak)
+            if not was_tracked and not entry.get("backup") and not entry.get("backupSymlinkTarget"):
+                try:
+                    entry["backup"] = bak.relative_to(plan.claude_dir).as_posix()
+                except ValueError:
+                    entry["backup"] = str(bak)
+                entry["backupSha256"] = sha256_bytes(fa.existing_bytes)
+                if orig_mode is not None:
+                    entry["backupMode"] = orig_mode
         if fa.kind in ("create", "update", "adopt", "noop") and fa.src_bytes is not None:
             new_hash = ownership_hash(fa.key, fa.src_bytes)
             old_hash = entry.get("sha256")
             if old_hash and old_hash != new_hash:
                 entry["previousSha256"] = old_hash
             entry["sha256"] = new_hash
+            if fa.key == CLAUDE_MD_KEY:
+                tpl_for_hash = fa.template_bytes if fa.template_bytes is not None else fa.src_bytes
+                new_block_hash = codemap_block_hash(tpl_for_hash)
+                if new_block_hash:
+                    old_block_hash = entry.get("codemapBlockSha256")
+                    if old_block_hash and old_block_hash != new_block_hash:
+                        entry["previousCodemapBlockSha256"] = old_block_hash
+                    entry["codemapBlockSha256"] = new_block_hash
 
     # 3. Write state BEFORE touching files or settings so a crash never loses original style/backups.
     state_bytes = (json.dumps(next_state, indent=2) + "\n").encode("utf-8")
     atomic_write_bytes(plan.state_path, state_bytes, mode=0o600)
 
-    # 4. Write managed files BEFORE activating settings.json.
+    # 4. Write managed files BEFORE activating settings.json (and clean up retired files).
     for fa in plan.file_actions:
         if fa.kind in ("create", "update"):
             assert fa.src_bytes is not None
             verify_file_unchanged(fa)
-            if fa.is_symlink:
-                os.unlink(fa.dest)
-            atomic_write_bytes(fa.dest, fa.src_bytes, mode=0o644)
+            mode = _compute_file_mode(fa.key, fa.dest, fa.is_symlink)
+            atomic_write_bytes(fa.dest, fa.src_bytes, mode=mode)
             print(f"Installed {fa.dest}")
         elif fa.kind == "adopt":
             print(f"Adopted {fa.dest}")
+        elif fa.kind == "remove" and fa.dropped_key:
+            verify_file_unchanged(fa)
+            os.unlink(fa.dest)
+            next_state.get("files", {}).pop(fa.key, None)
+            print(f"Removed retired {fa.dest}")
+        elif fa.kind == "restore" and fa.dropped_key:
+            verify_file_unchanged(fa)
+            if fa.symlink_target_to_restore is not None:
+                atomic_write_symlink(fa.dest, fa.symlink_target_to_restore)
+                print(f"Restored retired symlink {fa.dest} -> {fa.symlink_target_to_restore}")
+            elif fa.backup_to_restore is not None:
+                restored = fa.backup_to_restore.read_bytes()
+                restored_mode = (
+                    fa.backup_mode_to_restore
+                    if fa.backup_mode_to_restore is not None
+                    else stat.S_IMODE(os.lstat(fa.backup_to_restore).st_mode)
+                )
+                atomic_write_bytes(fa.dest, restored, mode=restored_mode)
+                print(f"Restored retired {fa.dest} <- {fa.backup_to_restore}")
+            next_state.get("files", {}).pop(fa.key, None)
 
     # 5. Patch settings.json LAST (after verifying no concurrent modification).
     if sa.kind in ("create", "patch"):
@@ -1269,7 +2089,16 @@ def apply_install(plan: Plan) -> None:
         )
         print(f"Patched {sa.target_path}: {summary}")
 
-    print("\nDone. Restart Claude Code to load CLAUDE.md, output style, rules, and cost settings.")
+    # Clear previousInstalled once settings are safely written, and persist retired key removals.
+    state_dirty = any(fa.dropped_key and fa.kind in ("remove", "restore") for fa in plan.file_actions)
+    for entry in next_state.get("settings", {}).values():
+        if isinstance(entry, dict) and "previousInstalled" in entry:
+            entry.pop("previousInstalled", None)
+            state_dirty = True
+    if state_dirty:
+        atomic_write_bytes(plan.state_path, (json.dumps(next_state, indent=2) + "\n").encode("utf-8"), mode=0o600)
+
+    print("\nDone. Restart Claude Code to load CLAUDE.md, codemap, output style, rules, and cost settings.")
 
 
 def apply_uninstall(plan: Plan) -> None:
@@ -1300,26 +2129,40 @@ def apply_uninstall(plan: Plan) -> None:
             verify_file_unchanged(fa)
             if fa.needs_backup and fa.existing_bytes is not None:
                 bak_src = Path(os.path.realpath(fa.dest)) if fa.is_symlink else fa.dest
-                bak = make_backup(bak_src, plan.backup_dir)
+                bak = make_backup(bak_src, plan.backup_dir, key=fa.key)
                 print(f"Backed up {fa.dest} -> {bak}")
             os.unlink(fa.dest)
             print(f"Removed {fa.dest}")
         elif fa.kind == "restore":
-            assert fa.backup_to_restore is not None
             verify_file_unchanged(fa)
             if fa.needs_backup and fa.existing_bytes is not None:
                 bak_src = Path(os.path.realpath(fa.dest)) if fa.is_symlink else fa.dest
-                bak = make_backup(bak_src, plan.backup_dir)
+                bak = make_backup(bak_src, plan.backup_dir, key=fa.key)
                 print(f"Backed up {fa.dest} -> {bak}")
-            restored = fa.backup_to_restore.read_bytes()
-            restored_mode = stat.S_IMODE(os.lstat(fa.backup_to_restore).st_mode)
-            if fa.is_symlink:
-                os.unlink(fa.dest)
-            atomic_write_bytes(fa.dest, restored, mode=restored_mode)
-            print(f"Restored {fa.dest} <- {fa.backup_to_restore}")
+            if fa.symlink_target_to_restore is not None:
+                atomic_write_symlink(fa.dest, fa.symlink_target_to_restore)
+                print(f"Restored {fa.dest} -> {fa.symlink_target_to_restore}")
+            else:
+                assert fa.backup_to_restore is not None
+                restored = fa.backup_to_restore.read_bytes()
+                restored_mode = (
+                    fa.backup_mode_to_restore
+                    if fa.backup_mode_to_restore is not None
+                    else stat.S_IMODE(os.lstat(fa.backup_to_restore).st_mode)
+                )
+                atomic_write_bytes(fa.dest, restored, mode=restored_mode)
+                print(f"Restored {fa.dest} <- {fa.backup_to_restore}")
         elif fa.kind == "keep_unmanaged":
             if plan.existing_state and fa.key in plan.existing_state.get("files", {}):
                 remaining_files[fa.key] = plan.existing_state["files"][fa.key]
+
+    for subdir in ("codemap", "bin"):
+        dir_path = plan.claude_dir / subdir
+        if dir_path.is_dir() and not os.path.islink(dir_path):
+            try:
+                dir_path.rmdir()
+            except OSError:
+                pass
 
     # 3. Update or remove state LAST
     if os.path.lexists(plan.state_path):
@@ -1329,11 +2172,14 @@ def apply_uninstall(plan: Plan) -> None:
             kept_state["settings"] = {}
             kept_state["hadOutputStyle"] = False
             kept_state["previousOutputStyle"] = None
-            kept_state.pop("env", None)
             atomic_write_bytes(plan.state_path, (json.dumps(kept_state, indent=2) + "\n").encode("utf-8"), mode=0o600)
             print(f"Kept {plan.state_path} because some items were not removed.")
         else:
             os.unlink(plan.state_path)
+
+    cache_dir = _codemap_cache_dir()
+    if cache_dir.exists():
+        print(f"Note: codemap cache directory was left in place: {cache_dir}")
 
     print("\nUninstall complete. Restart Claude Code to apply.")
 
@@ -1410,6 +2256,17 @@ def _managed_settings_paths() -> List[Path]:
     return paths
 
 
+def _env_overrides_managed_default(env_var: str, value: Any) -> bool:
+    setting_key = ENV_VAR_SETTING_MAP.get(env_var)
+    if setting_key is None or setting_key not in MANAGED_TOP_LEVEL_SETTINGS:
+        return True
+    if isinstance(value, bool):
+        return True
+    expected = str(MANAGED_TOP_LEVEL_SETTINGS[setting_key]).strip().lower()
+    actual = str(value).strip().lower()
+    return actual != expected
+
+
 def _find_conflicting_plugins(settings: Optional[Dict[str, Any]]) -> List[str]:
     if not settings:
         return []
@@ -1424,6 +2281,7 @@ def _find_conflicting_plugins(settings: Optional[Dict[str, Any]]) -> List[str]:
 
 
 def do_status(claude_dir: Path) -> int:
+    claude_dir = claude_dir.expanduser().resolve()
     state_path = claude_dir / STATE_FILENAME
     state, state_was_v1 = load_state(state_path)
     ok = True
@@ -1437,7 +2295,7 @@ def do_status(claude_dir: Path) -> int:
     for key, src_path in SRC_FILES.items():
         dest = claude_dir / REL_DESTS[key]
         rel = str(REL_DESTS[key])
-        src_bytes = src_path.read_bytes() if src_path.is_file() else None
+        src_bytes = render_source_bytes(key, src_path.read_bytes(), claude_dir) if src_path.is_file() else None
         src_hash = ownership_hash(key, src_bytes) if src_bytes is not None else None
         known_hashes = known_hashes_for(state, key)
         recorded_hash = None
@@ -1445,7 +2303,11 @@ def do_status(claude_dir: Path) -> int:
             recorded_hash = state["files"][key].get("sha256")
         v1_owned = state_was_v1 and key in V1_FILE_KEYS
 
-        if not os.path.lexists(dest):
+        sym_parent = find_symlink_parent(dest, claude_dir)
+        if sym_parent is not None:
+            print(f"  {rel:<{col_width}} symlinked parent {sym_parent} (unmanaged)")
+            ok = False
+        elif not os.path.lexists(dest):
             print(f"  {rel:<{col_width}} missing")
             ok = False
         elif dest.is_dir() and not os.path.islink(dest):
@@ -1464,13 +2326,28 @@ def do_status(claude_dir: Path) -> int:
             disk_hash = ownership_hash(key, disk_bytes)
             if disk_hash == src_hash:
                 is_managed = recorded_hash == disk_hash or v1_owned
-                custom_cg = (
+                custom_cm = (
                     key == CLAUDE_MD_KEY
                     and src_bytes is not None
-                    and has_custom_codegraph_block(disk_bytes, src_bytes)
+                    and has_custom_preserved_block(disk_bytes, src_bytes, state)
+                )
+                older_cm = (
+                    key == CLAUDE_MD_KEY
+                    and src_bytes is not None
+                    and not custom_cm
+                    and merge_preserved_block(src_bytes, disk_bytes, state) != disk_bytes
                 )
                 if is_managed:
-                    tag = "installed (matches repo; CodeGraph section customized)" if custom_cg else "installed (matches repo)"
+                    if _needs_executable_fix(key, dest):
+                        tag = "installed (not executable; run ./install to fix permissions)"
+                        ok = False
+                    elif older_cm:
+                        tag = "installed (older Codemap section; run ./install to update)"
+                        ok = False
+                    elif custom_cm:
+                        tag = "installed (matches repo; Codemap section customized)"
+                    else:
+                        tag = "installed (matches repo)"
                 else:
                     tag = "present (unmanaged, matches repo)"
                     ok = False
@@ -1549,7 +2426,7 @@ def do_status(claude_dir: Path) -> int:
         scope_env = data.get("env")
         if isinstance(scope_env, dict):
             for env_var in OVERRIDE_ENV_VARS:
-                if env_var in scope_env:
+                if env_var in scope_env and _env_overrides_managed_default(env_var, scope_env[env_var]):
                     warnings.append(f"Overridden by {loc}: env.{env_var} = {scope_env[env_var]!r}")
 
     # 3. Check duplicate plugins and env/modelSettings overrides in user settings & process env
@@ -1558,7 +2435,7 @@ def do_status(claude_dir: Path) -> int:
     collect_overrides("user settings", user_settings_resolved, user_settings, include_top_level=False)
     for env_var in OVERRIDE_ENV_VARS:
         env_val = os.environ.get(env_var)
-        if env_val is not None:
+        if env_val is not None and _env_overrides_managed_default(env_var, env_val):
             warnings.append(f"Process environment sets {env_var}={env_val!r} (overrides settings.json)")
 
     # 4. Check project & local settings overrides:
@@ -1584,6 +2461,7 @@ def do_status(claude_dir: Path) -> int:
     add_candidate("project settings (cwd)", cwd / ".claude" / "settings.json")
     if wt_root is not None:
         add_candidate("project local settings", wt_root / ".claude" / "settings.local.json")
+        add_candidate("project local settings (cwd)", cwd / ".claude" / "settings.local.json")
         if main_root is not None and main_root != wt_root:
             add_candidate("main worktree local settings", main_root / ".claude" / "settings.local.json")
     else:
@@ -1605,13 +2483,89 @@ def do_status(claude_dir: Path) -> int:
             warnings.append(f"Could not parse managed settings ({mpath}): {err}")
             continue
         collect_overrides("managed settings", mpath, data)
+        for plugin in _find_conflicting_plugins(data):
+            warnings.append(f"Duplicate plugin enabled in managed settings ({mpath}): {plugin}")
+
+    # 6. Read-only check for third-party codegraph MCP server in .claude.json and .mcp.json
+    codemap_bin_display = f"{format_claude_dir_display(claude_dir)}/bin/codemap"
+    default_claude_dir = (Path.home() / ".claude").resolve()
+    claude_json = (Path.home() / ".claude.json") if claude_dir == default_claude_dir else (claude_dir / ".claude.json")
+    if claude_json.is_file():
+        claude_json_data, claude_json_err = _read_json_safe(claude_json)
+        if claude_json_err:
+            warnings.append(f"Could not parse {claude_json}: {claude_json_err}")
+        elif claude_json_data:
+            mcp_servers = claude_json_data.get("mcpServers")
+            if isinstance(mcp_servers, dict):
+                for server_name in mcp_servers:
+                    if "codegraph" in str(server_name).lower():
+                        warnings.append(
+                            f"Separate CodeGraph MCP server {server_name!r} configured in {claude_json} "
+                            f"alongside built-in codemap ({codemap_bin_display})"
+                        )
+            projects = claude_json_data.get("projects")
+            if isinstance(projects, dict):
+                project_keys: List[str] = []
+                pwd = os.environ.get("PWD")
+                if pwd:
+                    try:
+                        if os.path.samefile(pwd, cwd):
+                            for cand in (pwd, str(Path(pwd))):
+                                if cand not in project_keys:
+                                    project_keys.append(cand)
+                    except OSError:
+                        pass
+                for p in (cwd, wt_root, main_root):
+                    if p is None:
+                        continue
+                    for cand in (str(p), os.path.realpath(str(p))):
+                        if cand not in project_keys:
+                            project_keys.append(cand)
+                for pkey in project_keys:
+                    p_cfg = projects.get(pkey)
+                    p_mcp = p_cfg.get("mcpServers") if isinstance(p_cfg, dict) else None
+                    if isinstance(p_mcp, dict):
+                        for server_name in p_mcp:
+                            if "codegraph" in str(server_name).lower():
+                                warnings.append(
+                                    f"Separate CodeGraph MCP server {server_name!r} configured for project {pkey} "
+                                    f"in {claude_json} alongside built-in codemap ({codemap_bin_display})"
+                                )
+
+    mcp_json_candidates: List[Path] = []
+    seen_mcp: set = set()
+    for base in (cwd, wt_root):
+        if base is None:
+            continue
+        mp = base / ".mcp.json"
+        if mp.is_file():
+            rp = mp.resolve()
+            if rp not in seen_mcp:
+                seen_mcp.add(rp)
+                mcp_json_candidates.append(mp)
+    for mp in mcp_json_candidates:
+        mp_data, mp_err = _read_json_safe(mp)
+        if mp_err:
+            warnings.append(f"Could not parse {mp}: {mp_err}")
+        elif mp_data and isinstance(mp_data.get("mcpServers"), dict):
+            for server_name in mp_data["mcpServers"]:
+                if "codegraph" in str(server_name).lower():
+                    warnings.append(
+                        f"Separate CodeGraph MCP server {server_name!r} configured in {mp} "
+                        f"alongside built-in codemap ({codemap_bin_display})"
+                    )
 
     if warnings:
         print("\nWarnings:")
         for w in warnings:
             print(f"  - {w}")
 
-    print("\nNote: Exit 0 means installed in user config (check Warnings for overrides). MDM/server-managed policies and --settings flags are not visible here; run /status and /doctor inside Claude Code to confirm effective settings.")
+    print(
+        "\nNote: Exit 0 means installed in user config (check Warnings for overrides). "
+        "MDM/server-managed policies and --settings flags are not visible here; inside Claude Code, "
+        "use /status for active settings sources, /effort status / /output-style / /autocompact for "
+        "effective values, and /doctor prompt-audit to check for rule contradictions."
+    )
     return 0 if ok else 1
 
 
@@ -1625,7 +2579,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         prog="./install",
         description=(
             "Patch Claude Code natively (no plugins, skills, or hooks) with "
-            "i-have-adhd output formatting, ponytail ultra, token/cost efficiency, "
+            "codemap CLI, i-have-adhd output formatting, ponytail ultra, token/cost efficiency, "
             "TDD, and self-describing code rules."
         ),
     )
@@ -1700,7 +2654,7 @@ def main(argv: List[str]) -> int:
                 return 0
             if args.dry_run:
                 print("\n[dry-run] No files were modified.")
-                return 0
+                return 1 if plan.conflicts else 0
             if not confirm_apply(yes=args.yes):
                 print("Cancelled.")
                 return 1

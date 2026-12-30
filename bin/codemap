@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import importlib.util
+from pathlib import Path
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+CODEMAP_DIR = PACKAGE_ROOT / "codemap"
+CODEMAP_INIT = CODEMAP_DIR / "__init__.py"
+
+_spec = importlib.util.spec_from_file_location(
+    "codemap",
+    CODEMAP_INIT,
+    submodule_search_locations=[str(CODEMAP_DIR)],
+)
+if not CODEMAP_INIT.is_file() or _spec is None or _spec.loader is None:
+    raise SystemExit(f"codemap: failed to load package from {CODEMAP_INIT}")
+_pkg = importlib.util.module_from_spec(_spec)
+sys.modules["codemap"] = _pkg
+_spec.loader.exec_module(_pkg)
+
+from codemap.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

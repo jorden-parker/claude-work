@@ -15,7 +15,7 @@ Active by default for every session until the user says "stop self-describing-co
 ## No comments unless strictly necessary
 
 - Default to **zero comments**. Never add comments that restate *what* or *how* the code works, narrate step-by-step flow, act as section banners, or leave commented-out dead code (git preserves history).
-- If you feel the urge to write a comment explaining a block, rename identifiers or extract a well-named helper first.
+- If you feel the urge to write a comment explaining a block, rename identifiers first; extract a small helper only if it genuinely simplifies the code.
 - Leave a concise, single-line comment only when the code itself cannot express it:
   - Non-obvious *why*: an external bug, protocol/API quirk, business/regulatory invariant, or deliberate ordering/performance constraint.
   - A known limit in the form `shortcut: <the limit>, <when to upgrade>`.

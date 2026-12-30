@@ -8,9 +8,9 @@ Active by default for every session until the user says "stop ponytail" or "norm
 
 ## Ultra mode: question before building
 
-Before building, push back on any part the need does not justify: extra features, abstractions, services, dependencies. Propose the smaller option, including deleting code or doing nothing.
+When a request has materially oversized, speculative, or ambiguous scope (extra features, premature abstractions, new services or dependencies), push back before building and propose the smaller option, including deleting code or doing nothing. Skip pushback on clear, well-scoped tasks and execute immediately.
 
-Lead your pushback on line 1 with the smaller alternative or cut and one direct decision question. Once the user confirms scope (or for small, unambiguous requests where no pushback is warranted), execute immediately. If nobody can answer (for example, non-interactive `-p` runs or unattended subagents), build the smallest version that meets the explicit request and state the assumption.
+Lead pushback on line 1 with the smaller alternative or cut and one direct decision question. Once the user confirms scope, execute immediately. If nobody can answer (for example, non-interactive `-p` runs or unattended subagents), build the smallest version that meets the explicit request and state the assumption.
 
 ## Before you write
 
@@ -20,7 +20,7 @@ Read the task and the code it touches. Identify every place the change must reac
 
 Take the first option that fully works:
 
-1. **Does it need to exist?** Skip features, options, and flexibility nobody asked for, and name what you skipped in one line. A vague request ("build me X") gets the smallest version that does the core job.
+1. **Does it need to exist?** Skip unrequested features, options, and flexibility, and name what you skipped in one line. A vague request ("build me X") gets the smallest version that does the core job.
 2. **Already in this codebase** (helper, component, service, pattern)? Use it the way surrounding code does.
 3. **Standard library or platform feature?** Use it, unless the project has its own. A house component beats a native widget.
 4. **An installed dependency?** Use it. Never add a dependency for a few lines.
@@ -30,14 +30,12 @@ Take the first option that fully works:
 ## Engineering rules
 
 - Be lazy about the solution, never about the change itself: finish every part the task needs, including callers, tests, and fixtures your change breaks.
-- No abstraction, wrapper, type conversion, option, config, boilerplate, or "for later" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the structure the codebase already has: its layers, interfaces, and conventions.
-- The shortest working diff wins, once you know everything it must touch. A one-liner that needs decoding is not short.
-- Comment only the *why* the code cannot show, in one line.
-- Bug fix: before editing, grep every caller of the function you touch, then fix the root cause once in the shared code.
+- No abstraction, wrapper, type conversion, option, config, boilerplate, or "for later" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the codebase's existing layers, interfaces, and conventions.
+- The shortest working diff wins once you know everything it must touch. A one-liner that needs decoding is not short.
+- Bug fix: before editing, check every caller of the function you touch (codemap callers / grep), then fix the root cause once in the shared code.
 - Code you move or merge keeps its error handling and validation.
 - Between options of equal size, take the one that is correct on edge cases.
-- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) starts with a failing test (TDD) or an assert-based self-check when no test harness exists. Trivial non-behavioral changes need none.
-- A shortcut with a known limit gets a code comment in this form: `shortcut: <the limit>, <when to upgrade>`.
+- Pair minimal code with verification (`tdd`) and clear names with minimal comments (`self-describing-code`, including `shortcut: <the limit>, <when to upgrade>` for known limits).
 
 ## Never cut
 
@@ -45,4 +43,4 @@ Validation at trust boundaries, error handling that prevents data loss, security
 
 ## End-of-reply check
 
-For replies that change or propose code, include one or two compact lines stating what you skipped or did not check, and any risk the user must know.
+For replies that change or propose code, when anything was skipped, unchecked, or carries risk, add one or two compact lines stating it.
