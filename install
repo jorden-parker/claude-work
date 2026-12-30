@@ -2,9 +2,13 @@
 """Non-destructive Claude Code config patcher for work machines.
 
 Configures Claude Code natively (no third-party plugins, skills, or hooks):
-  - ~/.claude/output-styles/adhd.md   (i-have-adhd output format)
-  - ~/.claude/rules/ponytail-ultra.md (ponytail ultra engineering rules)
-  - ~/.claude/settings.json           (patches only "outputStyle": "adhd")
+  - ~/.claude/CLAUDE.md                       (global instructions with preserved CodeGraph section)
+  - ~/.claude/output-styles/adhd.md           (i-have-adhd output format)
+  - ~/.claude/rules/ponytail-ultra.md         (ponytail ultra engineering rules)
+  - ~/.claude/rules/token-efficiency.md       (output token & session cost reduction)
+  - ~/.claude/rules/tdd.md                    (Red-Green-Refactor TDD workflow)
+  - ~/.claude/rules/self-describing-code.md   (clear naming, minimal comments)
+  - ~/.claude/settings.json                   (patches outputStyle, effortLevel, and autoCompactWindow)
 """
 
 from __future__ import annotations
@@ -24,17 +28,39 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 STYLE_NAME = "adhd"
+MANAGED_TOP_LEVEL_SETTINGS: Dict[str, Any] = {
+    "outputStyle": STYLE_NAME,
+    "effortLevel": "medium",
+    "autoCompactWindow": 200000,
+}
 STATE_FILENAME = ".work-claude-defaults-state.json"
 SCRIPT_DIR = Path(__file__).resolve().parent
+V1_FILE_KEYS = ("style", "rule")
+CLAUDE_MD_KEY = "claude-md"
+CODEGRAPH_START_MARKER = "<!-- codegraph:start -->"
+CODEGRAPH_END_MARKER = "<!-- codegraph:end -->"
 SRC_FILES = {
+    CLAUDE_MD_KEY: SCRIPT_DIR / "CLAUDE.md",
     "style": SCRIPT_DIR / "output-styles" / "adhd.md",
     "rule": SCRIPT_DIR / "rules" / "ponytail-ultra.md",
+    "token-efficiency": SCRIPT_DIR / "rules" / "token-efficiency.md",
+    "tdd": SCRIPT_DIR / "rules" / "tdd.md",
+    "self-describing-code": SCRIPT_DIR / "rules" / "self-describing-code.md",
 }
 REL_DESTS = {
+    CLAUDE_MD_KEY: Path("CLAUDE.md"),
     "style": Path("output-styles") / "adhd.md",
     "rule": Path("rules") / "ponytail-ultra.md",
+    "token-efficiency": Path("rules") / "token-efficiency.md",
+    "tdd": Path("rules") / "tdd.md",
+    "self-describing-code": Path("rules") / "self-describing-code.md",
 }
-PLUGIN_CONFLICT_TOKENS = ("ponytail", "i-have-adhd")
+PLUGIN_CONFLICT_TOKENS = ("ponytail", "i-have-adhd", "caveman")
+OVERRIDE_ENV_VARS = (
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+)
 
 
 class PatchError(Exception):
@@ -163,11 +189,16 @@ def _verify_json_invariant(patched: str, expected: Dict[str, Any], path_label: s
         raise PatchError(f"Internal error: patched {path_label} failed semantic equality check; aborting")
 
 
+def json_values_equal(left: Any, right: Any) -> bool:
+    return type(left) is type(right) and left == right
+
+
 def patch_json_set_key(raw: str, key: str, value: Any, path_label: str) -> str:
     """Set top-level `key` to `value` via minimal text splice, preserving all other bytes."""
+    encoded_key = json.dumps(key, ensure_ascii=False)
     encoded_val = json.dumps(value, ensure_ascii=False)
     if raw.strip() == "":
-        patched = f'{{\n  "{key}": {encoded_val}\n}}\n'
+        patched = f"{{\n  {encoded_key}: {encoded_val}\n}}\n"
         _verify_json_invariant(patched, {key: value}, path_label)
         return patched
 
@@ -180,7 +211,7 @@ def patch_json_set_key(raw: str, key: str, value: Any, path_label: str) -> str:
     expected[key] = value
 
     if matches:
-        if parsed.get(key) == value and type(parsed.get(key)) is type(value):
+        if json_values_equal(parsed.get(key), value):
             return raw
         m = matches[0]
         patched = raw[: m.val_start] + encoded_val + raw[m.val_end :]
@@ -190,7 +221,7 @@ def patch_json_set_key(raw: str, key: str, value: Any, path_label: str) -> str:
     nl = _detect_newline(raw)
     if not members:
         trailing_nl = nl if raw.endswith("\n") else ""
-        patched = raw[:open_brace] + "{" + nl + f'  "{key}": {encoded_val}' + nl + "}" + raw[close_brace + 1 :]
+        patched = raw[:open_brace] + "{" + nl + f"  {encoded_key}: {encoded_val}" + nl + "}" + raw[close_brace + 1 :]
         if not raw[close_brace + 1 :] and trailing_nl:
             patched += trailing_nl
         _verify_json_invariant(patched, expected, path_label)
@@ -199,9 +230,9 @@ def patch_json_set_key(raw: str, key: str, value: Any, path_label: str) -> str:
     last = members[-1]
     if _is_multiline_object(raw, open_brace, close_brace):
         indent = _detect_indent(raw, members)
-        insertion = f",{nl}{indent}{json.dumps(key, ensure_ascii=False)}: {encoded_val}"
+        insertion = f",{nl}{indent}{encoded_key}: {encoded_val}"
     else:
-        insertion = f", {json.dumps(key, ensure_ascii=False)}: {encoded_val}"
+        insertion = f", {encoded_key}: {encoded_val}"
 
     patched = raw[: last.val_end] + insertion + raw[last.val_end :]
     _verify_json_invariant(patched, expected, path_label)
@@ -254,6 +285,62 @@ def patch_json_delete_key(raw: str, key: str, path_label: str) -> str:
 
     _verify_json_invariant(patched, expected, path_label)
     return patched
+
+
+def apply_managed_settings_to_text(raw: str, path_label: str) -> str:
+    patched = raw
+    for key, value in MANAGED_TOP_LEVEL_SETTINGS.items():
+        patched = patch_json_set_key(patched, key, value, path_label)
+    return patched
+
+
+def extract_codegraph_block(text: str) -> Optional[str]:
+    if text.count(CODEGRAPH_START_MARKER) != 1 or text.count(CODEGRAPH_END_MARKER) != 1:
+        return None
+    start = text.find(CODEGRAPH_START_MARKER)
+    end = text.find(CODEGRAPH_END_MARKER)
+    if start == -1 or end == -1 or start >= end:
+        return None
+    return text[start : end + len(CODEGRAPH_END_MARKER)]
+
+
+def merge_codegraph_block(template_bytes: bytes, existing_bytes: bytes) -> bytes:
+    try:
+        template_text = template_bytes.decode("utf-8")
+        existing_text = existing_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return template_bytes
+    template_block = extract_codegraph_block(template_text)
+    existing_block = extract_codegraph_block(existing_text)
+    if template_block is None or existing_block is None:
+        return template_bytes
+    return template_text.replace(template_block, existing_block, 1).encode("utf-8")
+
+
+def has_custom_codegraph_block(existing_bytes: bytes, template_bytes: bytes) -> bool:
+    try:
+        existing_text = existing_bytes.decode("utf-8")
+        template_text = template_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    existing_block = extract_codegraph_block(existing_text)
+    template_block = extract_codegraph_block(template_text)
+    return existing_block is not None and template_block is not None and existing_block != template_block
+
+
+def ownership_hash(key: str, data: bytes) -> str:
+    if key == CLAUDE_MD_KEY:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return sha256_bytes(data)
+        block = extract_codegraph_block(text)
+        if block is not None:
+            normalized = text.replace(
+                block, f"{CODEGRAPH_START_MARKER}\n<preserved>\n{CODEGRAPH_END_MARKER}", 1
+            )
+            return sha256_bytes(normalized.encode("utf-8"))
+    return sha256_bytes(data)
 
 
 # ---------------------------------------------------------------------------
@@ -383,20 +470,43 @@ def load_state(state_path: Path) -> Tuple[Optional[Dict[str, Any]], bool]:
 
     if data.get("version") == 2:
         files = data.get("files")
-        if not isinstance(files, dict):
-            raise PatchError(f"Corrupt state file {state_path}: 'files' must be an object.")
+        if not isinstance(files, dict) or not all(isinstance(v, dict) for v in files.values()):
+            raise PatchError(f"Corrupt state file {state_path}: 'files' must be an object of objects.")
+        settings = data.get("settings")
+        if settings is None:
+            data["settings"] = {
+                "outputStyle": {
+                    "installed": data.get("installedStyleName", STYLE_NAME),
+                    "hadPrevious": bool(data.get("hadOutputStyle", False)),
+                    "previous": data.get("previousOutputStyle", None),
+                }
+            }
+        elif not isinstance(settings, dict) or not all(isinstance(v, dict) for v in settings.values()):
+            raise PatchError(f"Corrupt state file {state_path}: 'settings' must be an object of objects.")
         return data, False
 
-    # v1 state migration: no per-file hashes, keeps previousOutputStyle and backups.
     v1_backups = data.get("backups") if isinstance(data.get("backups"), dict) else {}
+    installed_style = data.get("installedStyleName", STYLE_NAME)
+    had_output_style = bool(data.get("hadOutputStyle", False))
+    prev_output_style = data.get("previousOutputStyle", None)
+    v1_tracked_keys = list(V1_FILE_KEYS) + [
+        k for k in v1_backups if k not in V1_FILE_KEYS and k in SRC_FILES
+    ]
     migrated = {
         "version": 2,
-        "installedStyleName": data.get("installedStyleName", STYLE_NAME),
-        "hadOutputStyle": bool(data.get("hadOutputStyle", False)),
-        "previousOutputStyle": data.get("previousOutputStyle", None),
+        "installedStyleName": installed_style,
+        "hadOutputStyle": had_output_style,
+        "previousOutputStyle": prev_output_style,
+        "settings": {
+            "outputStyle": {
+                "installed": installed_style,
+                "hadPrevious": had_output_style,
+                "previous": prev_output_style,
+            }
+        },
         "files": {
             key: {"sha256": None, "backup": v1_backups.get(key)}
-            for key in SRC_FILES
+            for key in v1_tracked_keys
         },
     }
     return migrated, True
@@ -485,7 +595,7 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
         if not src_path.is_file():
             raise PatchError(f"Source file missing: {src_path}")
         src_bytes = src_path.read_bytes()
-        src_hash = sha256_bytes(src_bytes)
+        src_hash = ownership_hash(key, src_bytes)
         dest = claude_dir / REL_DESTS[key]
 
         if os.path.lexists(dest) and dest.is_dir() and not os.path.islink(dest):
@@ -534,7 +644,7 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
             continue
 
         existing_bytes = dest.read_bytes()
-        existing_hash = sha256_bytes(existing_bytes)
+        existing_hash = ownership_hash(key, existing_bytes)
 
         if existing_hash in known_hashes:
             if existing_hash == src_hash and existing_hash == recorded_hash:
@@ -543,11 +653,27 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
                 )
             else:
                 check_writable_path(dest)
+                target_bytes = (
+                    merge_codegraph_block(src_bytes, existing_bytes)
+                    if key == CLAUDE_MD_KEY
+                    else src_bytes
+                )
+                reason = (
+                    "preserving custom CodeGraph section"
+                    if key == CLAUDE_MD_KEY and has_custom_codegraph_block(existing_bytes, src_bytes)
+                    else ""
+                )
                 plan.file_actions.append(
-                    FileAction(key=key, dest=dest, kind="update", src_bytes=src_bytes, existing_bytes=existing_bytes)
+                    FileAction(
+                        key=key,
+                        dest=dest,
+                        kind="update",
+                        src_bytes=target_bytes,
+                        existing_bytes=existing_bytes,
+                        reason=reason,
+                    )
                 )
         elif existing_hash == src_hash:
-            # Matches repo content (no state, or v1 state without hash): adopt cleanly.
             plan.file_actions.append(
                 FileAction(
                     key=key,
@@ -586,10 +712,13 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
                 )
                 plan.conflicts.append(f"{dest} {why}")
 
-    # Plan settings.json patch
     settings_path = claude_dir / "settings.json"
     target_path = resolve_settings_target(settings_path)
-    manual_hint = f'In {target_path}, set: "outputStyle": "{STYLE_NAME}"'
+    manual_hint = (
+        f'In {target_path}, set: "outputStyle": "{STYLE_NAME}", '
+        f'"effortLevel": "{MANAGED_TOP_LEVEL_SETTINGS["effortLevel"]}", '
+        f'and "autoCompactWindow": {MANAGED_TOP_LEVEL_SETTINGS["autoCompactWindow"]}'
+    )
 
     if os.path.lexists(target_path):
         orig_bytes = target_path.read_bytes()
@@ -598,7 +727,7 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
             orig_text = orig_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise PatchError(f"{target_path} is not valid UTF-8: {exc}") from exc
-        patched_text = patch_json_set_key(orig_text, "outputStyle", STYLE_NAME, str(target_path))
+        patched_text = apply_managed_settings_to_text(orig_text, str(target_path))
         new_bytes = patched_text.encode("utf-8")
         if new_bytes == orig_bytes:
             plan.settings_action = SettingsAction(
@@ -621,7 +750,7 @@ def build_install_plan(claude_dir: Path, force: bool) -> Plan:
             )
     else:
         check_writable_path(target_path, manual_hint=manual_hint)
-        new_text = patch_json_set_key("", "outputStyle", STYLE_NAME, str(target_path))
+        new_text = apply_managed_settings_to_text("", str(target_path))
         plan.settings_action = SettingsAction(
             settings_path=settings_path,
             target_path=target_path,
@@ -675,48 +804,107 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
             raise PatchError(f"{target_path} is not valid UTF-8: {exc}") from exc
 
         parsed, members, _, _ = parse_top_level_object(orig_text, str(target_path))
-        if len([m for m in members if m.key == "outputStyle"]) > 1:
-            raise PatchError(f"{target_path} contains duplicate top-level 'outputStyle' keys; fix manually first")
+        tracked_settings = state.get("settings", {}) if state else {}
+        keys_to_check = list(dict.fromkeys([*tracked_settings.keys(), *MANAGED_TOP_LEVEL_SETTINGS.keys()]))
+        for key in keys_to_check:
+            if len([m for m in members if m.key == key]) > 1:
+                raise PatchError(f"{target_path} contains duplicate top-level {key!r} keys; fix manually first")
 
-        cur_style = parsed.get("outputStyle")
-        if cur_style != STYLE_NAME:
-            plan.settings_action = SettingsAction(
-                settings_path=settings_path,
-                target_path=target_path,
-                kind="leave_other",
-                orig_bytes=orig_bytes,
-                new_bytes=orig_bytes,
-                orig_mode=orig_mode,
-                reason=f"outputStyle is {cur_style!r} (not {STYLE_NAME!r}); leaving untouched",
-            )
-        elif state is None and not force:
-            plan.settings_action = SettingsAction(
-                settings_path=settings_path,
-                target_path=target_path,
-                kind="leave_other",
-                orig_bytes=orig_bytes,
-                new_bytes=orig_bytes,
-                orig_mode=orig_mode,
-                reason="no state file found; leaving settings.json untouched (pass --force to remove outputStyle)",
-            )
-            plan.conflicts.append(f"{target_path} has outputStyle={STYLE_NAME!r} with no state file")
-        else:
-            had_prev = bool(state.get("hadOutputStyle", False)) if state else False
-            prev_val = state.get("previousOutputStyle", None) if state else None
-            if had_prev:
-                new_text = patch_json_set_key(orig_text, "outputStyle", prev_val, str(target_path))
+        managed_matches_without_state: List[str] = []
+        for key, managed_val in MANAGED_TOP_LEVEL_SETTINGS.items():
+            if key in parsed and json_values_equal(parsed.get(key), managed_val):
+                managed_matches_without_state.append(f"{key}={managed_val!r}")
+
+        if state is None and not force:
+            if managed_matches_without_state:
+                matched_desc = ", ".join(managed_matches_without_state)
+                plan.settings_action = SettingsAction(
+                    settings_path=settings_path,
+                    target_path=target_path,
+                    kind="leave_other",
+                    orig_bytes=orig_bytes,
+                    new_bytes=orig_bytes,
+                    orig_mode=orig_mode,
+                    reason="no state file found; leaving settings.json untouched (pass --force to revert managed settings)",
+                )
+                plan.conflicts.append(f"{target_path} has {matched_desc} with no state file")
             else:
-                new_text = patch_json_delete_key(orig_text, "outputStyle", str(target_path))
-            manual_hint = f'In {target_path}, revert "outputStyle"'
-            check_writable_path(target_path, manual_hint=manual_hint)
-            plan.settings_action = SettingsAction(
-                settings_path=settings_path,
-                target_path=target_path,
-                kind="patch",
-                orig_bytes=orig_bytes,
-                new_bytes=new_text.encode("utf-8"),
-                orig_mode=orig_mode,
-            )
+                plan.settings_action = SettingsAction(
+                    settings_path=settings_path,
+                    target_path=target_path,
+                    kind="noop",
+                    orig_bytes=orig_bytes,
+                    new_bytes=orig_bytes,
+                    orig_mode=orig_mode,
+                )
+        else:
+            new_text = orig_text
+            kept_notes: List[str] = []
+
+            for key in reversed(keys_to_check):
+                if state is not None:
+                    entry = tracked_settings.get(key)
+                    if not isinstance(entry, dict):
+                        continue
+                    expected_vals = [entry["installed"]] if "installed" in entry else []
+                    if "previousInstalled" in entry:
+                        expected_vals.append(entry["previousInstalled"])
+                    had_prev = bool(entry.get("hadPrevious", False))
+                    prev_val = entry.get("previous", None)
+                else:
+                    if key not in MANAGED_TOP_LEVEL_SETTINGS:
+                        continue
+                    expected_vals = [MANAGED_TOP_LEVEL_SETTINGS[key]]
+                    had_prev = False
+                    prev_val = None
+
+                if key not in parsed:
+                    if state is not None and expected_vals:
+                        kept_notes.append(f"{key} is unset (not {expected_vals[0]!r}); leaving untouched")
+                    continue
+
+                cur_val = parsed[key]
+                if not any(json_values_equal(cur_val, ev) for ev in expected_vals):
+                    if state is not None and expected_vals:
+                        kept_notes.append(f"{key} is {cur_val!r} (not {expected_vals[0]!r}); leaving untouched")
+                    continue
+                if had_prev:
+                    new_text = patch_json_set_key(new_text, key, prev_val, str(target_path))
+                else:
+                    new_text = patch_json_delete_key(new_text, key, str(target_path))
+
+            new_bytes = new_text.encode("utf-8")
+            if new_bytes != orig_bytes:
+                manual_hint = f"In {target_path}, revert managed settings"
+                check_writable_path(target_path, manual_hint=manual_hint)
+                plan.settings_action = SettingsAction(
+                    settings_path=settings_path,
+                    target_path=target_path,
+                    kind="patch",
+                    orig_bytes=orig_bytes,
+                    new_bytes=new_bytes,
+                    orig_mode=orig_mode,
+                    reason="; ".join(kept_notes),
+                )
+            elif kept_notes:
+                plan.settings_action = SettingsAction(
+                    settings_path=settings_path,
+                    target_path=target_path,
+                    kind="leave_other",
+                    orig_bytes=orig_bytes,
+                    new_bytes=orig_bytes,
+                    orig_mode=orig_mode,
+                    reason="; ".join(kept_notes),
+                )
+            else:
+                plan.settings_action = SettingsAction(
+                    settings_path=settings_path,
+                    target_path=target_path,
+                    kind="noop",
+                    orig_bytes=orig_bytes,
+                    new_bytes=orig_bytes,
+                    orig_mode=orig_mode,
+                )
     else:
         plan.settings_action = SettingsAction(
             settings_path=settings_path,
@@ -741,8 +929,9 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
 
         is_sym = os.path.islink(dest)
         existing_bytes = dest.read_bytes() if (not is_sym or dest.is_file()) else None
-        existing_hash = sha256_bytes(existing_bytes) if existing_bytes is not None else None
-        src_hash = sha256_bytes(src_path.read_bytes()) if src_path.is_file() else None
+        existing_hash = ownership_hash(key, existing_bytes) if existing_bytes is not None else None
+        src_bytes = src_path.read_bytes() if src_path.is_file() else None
+        src_hash = ownership_hash(key, src_bytes) if src_bytes is not None else None
 
         entry = state.get("files", {}).get(key) if state else None
         known_hashes = known_hashes_for(state, key)
@@ -755,10 +944,17 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
         if not is_sym and existing_hash is not None:
             if existing_hash in known_hashes:
                 owned = True
-            elif state_was_v1 and src_hash is not None and existing_hash == src_hash:
+            elif state_was_v1 and key in V1_FILE_KEYS and src_hash is not None and existing_hash == src_hash:
                 owned = True
 
-        if owned:
+        custom_codegraph = (
+            key == CLAUDE_MD_KEY
+            and existing_bytes is not None
+            and src_bytes is not None
+            and has_custom_codegraph_block(existing_bytes, src_bytes)
+        )
+
+        if owned and not custom_codegraph:
             check_writable_path(dest)
             if backup_path is not None:
                 plan.file_actions.append(
@@ -804,6 +1000,8 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
         else:
             if is_sym:
                 why = f"{dest} is a symlink; keeping"
+            elif custom_codegraph:
+                why = f"{dest} has custom CodeGraph instructions; keeping (pass --force to back up and remove)"
             elif state is None:
                 why = f"{dest} is not tracked by state; keeping (pass --force to back up and remove)"
             else:
@@ -814,6 +1012,8 @@ def build_uninstall_plan(claude_dir: Path, force: bool) -> Plan:
             plan.conflicts.append(why)
 
     if plan_has_changes(plan):
+        if os.path.lexists(state_path):
+            check_writable_path(state_path)
         will_backup = (
             (plan.settings_action is not None and plan.settings_action.kind == "patch")
             or any(fa.needs_backup for fa in plan.file_actions)
@@ -894,7 +1094,8 @@ def render_plan(plan: Plan) -> None:
             print(f"  [keep]     {label}: {sa.reason}")
         elif sa.kind in ("create", "patch"):
             tag = "[create]" if sa.kind == "create" else "[patch] "
-            print(f"  {tag}  {label}")
+            note = f" ({sa.reason})" if sa.reason else ""
+            print(f"  {tag}  {label}{note}")
             before = (sa.orig_bytes or b"").decode("utf-8", errors="replace")
             after = (sa.new_bytes or b"").decode("utf-8", errors="replace")
             diff = unified_diff_text(before, after, label)
@@ -953,37 +1154,62 @@ def apply_install(plan: Plan) -> None:
     sa = plan.settings_action
     assert sa is not None
 
-    # Inspect current settings.json value for accurate previousOutputStyle tracking.
-    cur_had_style = False
-    cur_style = None
+    parsed_orig: Dict[str, Any] = {}
     if sa.orig_bytes is not None:
-        parsed, _, _, _ = parse_top_level_object(sa.orig_bytes.decode("utf-8"), str(sa.target_path))
-        cur_had_style = "outputStyle" in parsed
-        cur_style = parsed.get("outputStyle")
+        parsed_orig, _, _, _ = parse_top_level_object(sa.orig_bytes.decode("utf-8"), str(sa.target_path))
 
     style_adopted = any(fa.key == "style" and fa.kind == "adopt" for fa in plan.file_actions)
+    token_rule_adopted = any(fa.key == "token-efficiency" and fa.kind == "adopt" for fa in plan.file_actions)
 
-    # 1. Build next state (preserving original backups; updating previousOutputStyle when user switched away).
     if plan.existing_state is not None:
         next_state = json.loads(json.dumps(plan.existing_state))
-        if cur_style != STYLE_NAME:
-            next_state["hadOutputStyle"] = cur_had_style
-            next_state["previousOutputStyle"] = cur_style
     else:
-        if cur_style == STYLE_NAME and style_adopted:
-            # Adopting a manual install (or recovered state): uninstall should remove outputStyle, not leave a dangling ref.
-            had_style = False
-            prev_style = None
-        else:
-            had_style = cur_had_style
-            prev_style = cur_style
         next_state = {
             "version": 2,
             "installedStyleName": STYLE_NAME,
-            "hadOutputStyle": had_style,
-            "previousOutputStyle": prev_style,
+            "hadOutputStyle": False,
+            "previousOutputStyle": None,
+            "settings": {},
             "files": {},
         }
+
+    settings_state = next_state.setdefault("settings", {})
+    for key, managed_val in MANAGED_TOP_LEVEL_SETTINGS.items():
+        cur_had = key in parsed_orig
+        cur_val = parsed_orig.get(key)
+        existing_entry = settings_state.get(key)
+        is_adopted_match = (
+            plan.existing_state is None
+            and cur_had
+            and json_values_equal(cur_val, managed_val)
+            and ((key == "outputStyle" and style_adopted) or (key != "outputStyle" and token_rule_adopted))
+        )
+        if existing_entry is None:
+            if is_adopted_match:
+                settings_state[key] = {"installed": managed_val, "hadPrevious": False, "previous": None}
+            else:
+                settings_state[key] = {"installed": managed_val, "hadPrevious": cur_had, "previous": cur_val}
+        else:
+            recorded_installed = existing_entry.get("installed")
+            has_recorded = "installed" in existing_entry
+            has_prev_installed = "previousInstalled" in existing_entry
+            recorded_prev_installed = existing_entry.get("previousInstalled")
+            matches_ours = cur_had and (
+                (has_recorded and json_values_equal(cur_val, recorded_installed))
+                or (has_prev_installed and json_values_equal(cur_val, recorded_prev_installed))
+                or json_values_equal(cur_val, managed_val)
+            )
+            if not matches_ours:
+                existing_entry["hadPrevious"] = cur_had
+                existing_entry["previous"] = cur_val
+            if has_recorded and not json_values_equal(recorded_installed, managed_val):
+                existing_entry["previousInstalled"] = recorded_installed
+            existing_entry["installed"] = managed_val
+
+    style_entry = settings_state["outputStyle"]
+    next_state["installedStyleName"] = STYLE_NAME
+    next_state["hadOutputStyle"] = bool(style_entry["hadPrevious"])
+    next_state["previousOutputStyle"] = style_entry["previous"]
 
     # Verify files have not changed on disk since planning before making backups or writing.
     for fa in plan.file_actions:
@@ -1011,7 +1237,7 @@ def apply_install(plan: Plan) -> None:
             if not was_tracked and not entry.get("backup"):
                 entry["backup"] = str(bak)
         if fa.kind in ("create", "update", "adopt", "noop") and fa.src_bytes is not None:
-            new_hash = sha256_bytes(fa.src_bytes)
+            new_hash = ownership_hash(fa.key, fa.src_bytes)
             old_hash = entry.get("sha256")
             if old_hash and old_hash != new_hash:
                 entry["previousSha256"] = old_hash
@@ -1038,9 +1264,12 @@ def apply_install(plan: Plan) -> None:
         assert sa.new_bytes is not None
         verify_settings_unchanged(sa)
         atomic_write_bytes(sa.target_path, sa.new_bytes, mode=sa.orig_mode)
-        print(f"Patched {sa.target_path}: outputStyle = \"{STYLE_NAME}\"")
+        summary = ", ".join(
+            f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in MANAGED_TOP_LEVEL_SETTINGS.items()
+        )
+        print(f"Patched {sa.target_path}: {summary}")
 
-    print("\nDone. Restart Claude Code to load the output style and rule.")
+    print("\nDone. Restart Claude Code to load CLAUDE.md, output style, rules, and cost settings.")
 
 
 def apply_uninstall(plan: Plan) -> None:
@@ -1095,8 +1324,12 @@ def apply_uninstall(plan: Plan) -> None:
     # 3. Update or remove state LAST
     if os.path.lexists(plan.state_path):
         if plan.conflicts and plan.existing_state is not None:
-            kept_state = dict(plan.existing_state)
+            kept_state = json.loads(json.dumps(plan.existing_state))
             kept_state["files"] = remaining_files
+            kept_state["settings"] = {}
+            kept_state["hadOutputStyle"] = False
+            kept_state["previousOutputStyle"] = None
+            kept_state.pop("env", None)
             atomic_write_bytes(plan.state_path, (json.dumps(kept_state, indent=2) + "\n").encode("utf-8"), mode=0o600)
             print(f"Kept {plan.state_path} because some items were not removed.")
         else:
@@ -1198,45 +1431,58 @@ def do_status(claude_dir: Path) -> int:
 
     print(f"Target Claude dir: {claude_dir}")
 
+    col_width = 36
+
     # 1. Files
     for key, src_path in SRC_FILES.items():
         dest = claude_dir / REL_DESTS[key]
         rel = str(REL_DESTS[key])
-        src_hash = sha256_bytes(src_path.read_bytes()) if src_path.is_file() else None
+        src_bytes = src_path.read_bytes() if src_path.is_file() else None
+        src_hash = ownership_hash(key, src_bytes) if src_bytes is not None else None
         known_hashes = known_hashes_for(state, key)
         recorded_hash = None
         if state and isinstance(state.get("files", {}).get(key), dict):
             recorded_hash = state["files"][key].get("sha256")
+        v1_owned = state_was_v1 and key in V1_FILE_KEYS
 
         if not os.path.lexists(dest):
-            print(f"  {rel:<28} missing")
+            print(f"  {rel:<{col_width}} missing")
             ok = False
         elif dest.is_dir() and not os.path.islink(dest):
-            print(f"  {rel:<28} ERROR: directory")
+            print(f"  {rel:<{col_width}} ERROR: directory")
             ok = False
         elif os.path.islink(dest):
-            print(f"  {rel:<28} symlink -> {os.readlink(dest)} (unmanaged)")
+            print(f"  {rel:<{col_width}} symlink -> {os.readlink(dest)} (unmanaged)")
             ok = False
         else:
             try:
-                disk_hash = sha256_bytes(dest.read_bytes())
+                disk_bytes = dest.read_bytes()
             except OSError as exc:
-                print(f"  {rel:<28} ERROR: {exc}")
+                print(f"  {rel:<{col_width}} ERROR: {exc}")
                 ok = False
                 continue
+            disk_hash = ownership_hash(key, disk_bytes)
             if disk_hash == src_hash:
-                tag = "installed (matches repo)" if (recorded_hash == disk_hash or state_was_v1) else "present (unmanaged, matches repo)"
-                if recorded_hash is None and not state_was_v1:
+                is_managed = recorded_hash == disk_hash or v1_owned
+                custom_cg = (
+                    key == CLAUDE_MD_KEY
+                    and src_bytes is not None
+                    and has_custom_codegraph_block(disk_bytes, src_bytes)
+                )
+                if is_managed:
+                    tag = "installed (matches repo; CodeGraph section customized)" if custom_cg else "installed (matches repo)"
+                else:
+                    tag = "present (unmanaged, matches repo)"
                     ok = False
-                print(f"  {rel:<28} {tag}")
+                print(f"  {rel:<{col_width}} {tag}")
             elif disk_hash in known_hashes:
-                print(f"  {rel:<28} installed (older version; run ./install to update)")
+                print(f"  {rel:<{col_width}} installed (older version; run ./install to update)")
                 ok = False
             elif known_hashes:
-                print(f"  {rel:<28} locally modified (drifted from installed version)")
+                print(f"  {rel:<{col_width}} locally modified (drifted from installed version)")
                 ok = False
             else:
-                print(f"  {rel:<28} present (differs from repo)")
+                print(f"  {rel:<{col_width}} present (differs from repo)")
                 ok = False
 
     # 2. User settings.json
@@ -1244,7 +1490,8 @@ def do_status(claude_dir: Path) -> int:
     user_settings: Optional[Dict[str, Any]] = None
     user_settings_resolved: Optional[Path] = None
     if not os.path.lexists(settings_path):
-        print(f"  {'settings.json outputStyle':<28} unset (settings.json missing)")
+        for key in MANAGED_TOP_LEVEL_SETTINGS:
+            print(f"  {f'settings.json {key}':<{col_width}} unset (settings.json missing)")
         ok = False
     else:
         try:
@@ -1253,25 +1500,66 @@ def do_status(claude_dir: Path) -> int:
             raw = target.read_text(encoding="utf-8")
             parsed, members, _, _ = parse_top_level_object(raw, str(target))
             user_settings = parsed
-            dups = [m for m in members if m.key == "outputStyle"]
-            if len(dups) > 1:
-                print(f"  {'settings.json outputStyle':<28} ERROR: duplicate keys")
-                ok = False
-            elif parsed.get("outputStyle") == STYLE_NAME:
-                print(f"  {'settings.json outputStyle':<28} \"{STYLE_NAME}\" (set in user settings; confirm with /status)")
-            elif "outputStyle" not in parsed:
-                print(f"  {'settings.json outputStyle':<28} unset")
-                ok = False
-            else:
-                print(f"  {'settings.json outputStyle':<28} {parsed['outputStyle']!r} (expected \"{STYLE_NAME}\")")
-                ok = False
+            for key, expected_val in MANAGED_TOP_LEVEL_SETTINGS.items():
+                label = f"settings.json {key}"
+                dups = [m for m in members if m.key == key]
+                if len(dups) > 1:
+                    print(f"  {label:<{col_width}} ERROR: duplicate keys")
+                    ok = False
+                elif key in parsed and json_values_equal(parsed[key], expected_val):
+                    rendered = json.dumps(expected_val, ensure_ascii=False)
+                    if key == "outputStyle":
+                        note = "set in user settings; confirm with /status"
+                    elif key == "effortLevel":
+                        note = "set in user settings; applies to older models (5.5+/Fable 5.2+ already default to medium)"
+                    else:
+                        note = "set in user settings; confirm with /status"
+                    print(f"  {label:<{col_width}} {rendered} ({note})")
+                elif key not in parsed:
+                    print(f"  {label:<{col_width}} unset")
+                    ok = False
+                else:
+                    expected_rendered = json.dumps(expected_val, ensure_ascii=False)
+                    print(f"  {label:<{col_width}} {parsed[key]!r} (expected {expected_rendered})")
+                    ok = False
         except (PatchError, OSError, UnicodeDecodeError) as exc:
-            print(f"  {'settings.json outputStyle':<28} ERROR: {exc}")
+            print(f"  {'settings.json':<{col_width}} ERROR: {exc}")
             ok = False
 
-    # 3. Check duplicate plugins in user settings
+    def collect_overrides(
+        scope_label: str, path: Optional[Path], data: Optional[Dict[str, Any]], include_top_level: bool = True
+    ) -> None:
+        if not data:
+            return
+        loc = f"{scope_label} ({path})" if path is not None else scope_label
+        if include_top_level:
+            for key, expected_val in MANAGED_TOP_LEVEL_SETTINGS.items():
+                if key in data and not json_values_equal(data[key], expected_val):
+                    warnings.append(f"Overridden by {loc}: {key} = {data[key]!r}")
+        model_settings = data.get("modelSettings")
+        if isinstance(model_settings, dict):
+            for model_name, model_cfg in model_settings.items():
+                if not isinstance(model_cfg, dict):
+                    continue
+                for key in ("effortLevel", "autoCompactWindow"):
+                    if key in model_cfg and not json_values_equal(model_cfg[key], MANAGED_TOP_LEVEL_SETTINGS[key]):
+                        warnings.append(
+                            f"Overridden by {loc}: modelSettings.{model_name}.{key} = {model_cfg[key]!r}"
+                        )
+        scope_env = data.get("env")
+        if isinstance(scope_env, dict):
+            for env_var in OVERRIDE_ENV_VARS:
+                if env_var in scope_env:
+                    warnings.append(f"Overridden by {loc}: env.{env_var} = {scope_env[env_var]!r}")
+
+    # 3. Check duplicate plugins and env/modelSettings overrides in user settings & process env
     for plugin in _find_conflicting_plugins(user_settings):
         warnings.append(f"Duplicate plugin enabled in user settings: {plugin}")
+    collect_overrides("user settings", user_settings_resolved, user_settings, include_top_level=False)
+    for env_var in OVERRIDE_ENV_VARS:
+        env_val = os.environ.get(env_var)
+        if env_val is not None:
+            warnings.append(f"Process environment sets {env_var}={env_val!r} (overrides settings.json)")
 
     # 4. Check project & local settings overrides:
     #    - Shared .claude/settings.json is read from the session's working directory (cwd).
@@ -1306,8 +1594,7 @@ def do_status(claude_dir: Path) -> int:
         if err:
             warnings.append(f"Could not parse {label} ({path}): {err}")
             continue
-        if data and "outputStyle" in data and data["outputStyle"] != STYLE_NAME:
-            warnings.append(f"Overridden by {label} ({path}): outputStyle = {data['outputStyle']!r}")
+        collect_overrides(label, path, data)
         for plugin in _find_conflicting_plugins(data):
             warnings.append(f"Duplicate plugin enabled in {label} ({path}): {plugin}")
 
@@ -1317,15 +1604,14 @@ def do_status(claude_dir: Path) -> int:
         if err:
             warnings.append(f"Could not parse managed settings ({mpath}): {err}")
             continue
-        if data and "outputStyle" in data and data["outputStyle"] != STYLE_NAME:
-            warnings.append(f"Overridden by managed settings ({mpath}): outputStyle = {data['outputStyle']!r}")
+        collect_overrides("managed settings", mpath, data)
 
     if warnings:
         print("\nWarnings:")
         for w in warnings:
             print(f"  - {w}")
 
-    print("\nNote: MDM/server-managed policies and --settings flags are not visible here; run /status and /doctor inside Claude Code to confirm effective settings.")
+    print("\nNote: Exit 0 means installed in user config (check Warnings for overrides). MDM/server-managed policies and --settings flags are not visible here; run /status and /doctor inside Claude Code to confirm effective settings.")
     return 0 if ok else 1
 
 
@@ -1339,7 +1625,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         prog="./install",
         description=(
             "Patch Claude Code natively (no plugins, skills, or hooks) with "
-            "i-have-adhd output formatting and ponytail ultra engineering rules."
+            "i-have-adhd output formatting, ponytail ultra, token/cost efficiency, "
+            "TDD, and self-describing code rules."
         ),
     )
     parser.add_argument(

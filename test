@@ -37,6 +37,8 @@ def run_cli(*args: str, env: dict | None = None, cwd: Path | None = None) -> sub
     run_env = os.environ.copy()
     run_env.pop("CLAUDE_CONFIG_DIR", None)
     run_env.pop("WORK_CLAUDE_MANAGED_DIR", None)
+    for var in MOD.OVERRIDE_ENV_VARS:
+        run_env.pop(var, None)
     if env:
         run_env.update(env)
     return subprocess.run(
@@ -65,6 +67,35 @@ class ContentSanityTests(unittest.TestCase):
         notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         self.assertIn("DietrichGebert", notices)
         self.assertIn("Ayoub Ghriss", notices)
+
+    def test_new_rules_and_claude_md_have_expected_guidance(self) -> None:
+        claude_md = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- codegraph:start -->", claude_md)
+        self.assertIn("<!-- codegraph:end -->", claude_md)
+        self.assertIn("## CodeGraph", claude_md)
+
+        token_rule = (ROOT / "rules" / "token-efficiency.md").read_text(encoding="utf-8")
+        self.assertNotIn("paths:", token_rule)
+        self.assertIn("stop token-efficiency", token_rule)
+        self.assertIn("output tokens", token_rule.lower())
+        self.assertIn("session cost", token_rule.lower())
+        self.assertIn("set -o pipefail", token_rule)
+        self.assertIn("ultrathink", token_rule)
+
+        tdd_rule = (ROOT / "rules" / "tdd.md").read_text(encoding="utf-8")
+        self.assertNotIn("paths:", tdd_rule)
+        self.assertIn("stop tdd", tdd_rule)
+        self.assertIn("Red", tdd_rule)
+        self.assertIn("Green", tdd_rule)
+        self.assertIn("Refactor", tdd_rule)
+
+        clean_code_rule = (ROOT / "rules" / "self-describing-code.md").read_text(encoding="utf-8")
+        self.assertNotIn("paths:", clean_code_rule)
+        self.assertIn("stop self-describing-code", clean_code_rule)
+        self.assertIn("stop clean-code", clean_code_rule)
+        self.assertIn("zero comments", clean_code_rule.lower())
+        self.assertIn("leave unrelated existing comments", clean_code_rule.lower())
+        self.assertIn("shortcut:", clean_code_rule)
 
 
 class JsonSpliceTests(unittest.TestCase):
@@ -121,6 +152,24 @@ class JsonSpliceTests(unittest.TestCase):
         with self.assertRaises(MOD.PatchError):
             MOD.patch_json_delete_key(dup, "outputStyle", "settings.json")
 
+    def test_crlf_and_empty_object_round_trip(self) -> None:
+        orig_crlf = '{\r\n  "theme": "dark"\r\n}\r\n'
+        patched = MOD.apply_managed_settings_to_text(orig_crlf, "settings.json")
+        self.assertNotIn("\n", patched.replace("\r\n", ""))
+        self.assertEqual(json.loads(patched)["autoCompactWindow"], 200000)
+
+        reverted = patched
+        for key in reversed(list(MOD.MANAGED_TOP_LEVEL_SETTINGS.keys())):
+            reverted = MOD.patch_json_delete_key(reverted, key, "settings.json")
+        self.assertEqual(reverted, orig_crlf)
+
+        empty_patched = MOD.apply_managed_settings_to_text("{}", "settings.json")
+        self.assertEqual(json.loads(empty_patched)["autoCompactWindow"], 200000)
+        empty_reverted = empty_patched
+        for key in reversed(list(MOD.MANAGED_TOP_LEVEL_SETTINGS.keys())):
+            empty_reverted = MOD.patch_json_delete_key(empty_reverted, key, "settings.json")
+        self.assertEqual(empty_reverted, "{}")
+
 
 class PatcherEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -154,9 +203,16 @@ class PatcherEndToEndTests(unittest.TestCase):
 
         r_ok = run_cli("--yes", "--claude-dir", str(d))
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue((d / "CLAUDE.md").is_file())
         self.assertTrue((d / "output-styles" / "adhd.md").is_file())
         self.assertTrue((d / "rules" / "ponytail-ultra.md").is_file())
-        self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "adhd")
+        self.assertTrue((d / "rules" / "token-efficiency.md").is_file())
+        self.assertTrue((d / "rules" / "tdd.md").is_file())
+        self.assertTrue((d / "rules" / "self-describing-code.md").is_file())
+        installed_settings = json.loads((d / "settings.json").read_text())
+        self.assertEqual(installed_settings["outputStyle"], "adhd")
+        self.assertEqual(installed_settings["effortLevel"], "medium")
+        self.assertEqual(installed_settings["autoCompactWindow"], 200000)
         self.assertIn("Restart Claude Code", r_ok.stdout)
 
         # Idempotent second install is a no-op
@@ -168,13 +224,20 @@ class PatcherEndToEndTests(unittest.TestCase):
         r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
         self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
         self.assertIn("set in user settings; confirm with /status", r_st.stdout)
+        self.assertIn("CLAUDE.md", r_st.stdout)
+        self.assertIn("effortLevel", r_st.stdout)
+        self.assertIn("autoCompactWindow", r_st.stdout)
         self.assertNotIn("(active)", r_st.stdout)
 
         # Uninstall cleans up everything cleanly
         r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
         self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertFalse((d / "CLAUDE.md").exists())
         self.assertFalse((d / "output-styles" / "adhd.md").exists())
         self.assertFalse((d / "rules" / "ponytail-ultra.md").exists())
+        self.assertFalse((d / "rules" / "token-efficiency.md").exists())
+        self.assertFalse((d / "rules" / "tdd.md").exists())
+        self.assertFalse((d / "rules" / "self-describing-code.md").exists())
         self.assertFalse((d / ".work-claude-defaults-state.json").exists())
         self.assertEqual(json.loads((d / "settings.json").read_text()), {})
 
@@ -193,7 +256,12 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.lstat(dotfiles).st_mode), 0o600)
         self.assertEqual(
             dotfiles.read_text(encoding="utf-8"),
-            '{\n    "theme": "café",\n    "outputStyle": "adhd"\n}\n',
+            '{\n'
+            '    "theme": "café",\n'
+            '    "outputStyle": "adhd",\n'
+            '    "effortLevel": "medium",\n'
+            '    "autoCompactWindow": 200000\n'
+            '}\n',
         )
 
         # Reinstall does not clobber saved previousOutputStyle
@@ -576,6 +644,346 @@ class PatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(rule_path.read_text(), "# edited mid-prompt\n")
         # settings.json must also remain untouched because pre-verify ran before mutating settings
         self.assertEqual(json.loads((d / "settings.json").read_text())["outputStyle"], "adhd")
+
+    def test_existing_cost_settings_and_env_preserved_and_restored(self) -> None:
+        d = self.base / "cost-settings"
+        d.mkdir()
+        orig = (
+            "{\n"
+            '  "effortLevel": "high",\n'
+            '  "autoCompactWindow": 300000,\n'
+            '  "env": {\n'
+            '    "CLAUDE_CODE_USE_BEDROCK": "1"\n'
+            "  }\n"
+            "}\n"
+        )
+        (d / "settings.json").write_text(orig, encoding="utf-8")
+
+        r_in = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+        after = json.loads((d / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["effortLevel"], "medium")
+        self.assertEqual(after["autoCompactWindow"], 200000)
+        self.assertEqual(after["env"]["CLAUDE_CODE_USE_BEDROCK"], "1")
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        self.assertEqual((d / "settings.json").read_text(encoding="utf-8"), orig)
+
+    def test_user_changed_cost_setting_left_untouched_on_uninstall(self) -> None:
+        d = self.base / "user-edited-effort"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        settings_path = d / "settings.json"
+        updated = json.loads(settings_path.read_text(encoding="utf-8"))
+        updated["effortLevel"] = "high"
+        updated["autoCompactWindow"] = 350000
+        settings_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stderr)
+        reverted = json.loads(settings_path.read_text(encoding="utf-8"))
+        self.assertNotIn("outputStyle", reverted)
+        self.assertEqual(reverted["effortLevel"], "high")
+        self.assertEqual(reverted["autoCompactWindow"], 350000)
+
+    def test_upgrade_from_prior_v2_state_installs_new_rules_and_cost_settings_cleanly(self) -> None:
+        d = self.base / "v2-upgrade"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        old_rule_bytes = b"# previous ponytail rule\n"
+        (d / "output-styles" / "adhd.md").write_bytes((ROOT / "output-styles" / "adhd.md").read_bytes())
+        (d / "rules" / "ponytail-ultra.md").write_bytes(old_rule_bytes)
+        (d / "settings.json").write_text('{\n  "outputStyle": "adhd"\n}\n', encoding="utf-8")
+        (d / ".work-claude-defaults-state.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "installedStyleName": "adhd",
+                    "hadOutputStyle": True,
+                    "previousOutputStyle": "Concise",
+                    "files": {
+                        "style": {
+                            "sha256": MOD.sha256_bytes((ROOT / "output-styles" / "adhd.md").read_bytes()),
+                            "previousSha256": None,
+                            "backup": None,
+                        },
+                        "rule": {
+                            "sha256": MOD.sha256_bytes(old_rule_bytes),
+                            "previousSha256": None,
+                            "backup": None,
+                        },
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        r_up = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
+        self.assertEqual(
+            (d / "rules" / "ponytail-ultra.md").read_bytes(),
+            (ROOT / "rules" / "ponytail-ultra.md").read_bytes(),
+        )
+        self.assertTrue((d / "CLAUDE.md").is_file())
+        self.assertTrue((d / "rules" / "token-efficiency.md").is_file())
+        self.assertTrue((d / "rules" / "tdd.md").is_file())
+        self.assertTrue((d / "rules" / "self-describing-code.md").is_file())
+
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertEqual(r_un.returncode, 0, r_un.stdout + r_un.stderr)
+        final_settings = json.loads((d / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(final_settings, {"outputStyle": "Concise"})
+
+    def test_status_detects_model_settings_env_and_caveman_plugin_conflicts(self) -> None:
+        d = self.base / "status-cost"
+        d.mkdir()
+        (d / "settings.json").write_text(
+            json.dumps(
+                {
+                    "enabledPlugins": {"caveman@community": True},
+                    "modelSettings": {"claude-opus-5-6": {"effortLevel": "high"}},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        project = self.base / "proj"
+        (project / ".claude").mkdir(parents=True)
+        (project / ".claude" / "settings.json").write_text(
+            json.dumps(
+                {
+                    "effortLevel": "max",
+                    "autoCompactWindow": 400000,
+                    "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "95"},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        r = run_cli(
+            "status",
+            "--claude-dir",
+            str(d),
+            cwd=project,
+            env={"CLAUDE_CODE_EFFORT_LEVEL": "high"},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Duplicate plugin enabled in user settings: caveman@community", r.stdout)
+        self.assertIn("modelSettings.claude-opus-5-6.effortLevel = 'high'", r.stdout)
+        self.assertIn("Process environment sets CLAUDE_CODE_EFFORT_LEVEL='high'", r.stdout)
+        self.assertIn("effortLevel = 'max'", r.stdout)
+        self.assertIn("autoCompactWindow = 400000", r.stdout)
+        self.assertIn("env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '95'", r.stdout)
+
+    def test_manual_install_adopt_all_rules_and_cost_settings_then_uninstall(self) -> None:
+        d = self.base / "manual-all"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        for key, src_path in MOD.SRC_FILES.items():
+            (d / MOD.REL_DESTS[key]).write_bytes(src_path.read_bytes())
+        (d / "settings.json").write_text(
+            json.dumps(
+                {
+                    "outputStyle": "adhd",
+                    "effortLevel": "medium",
+                    "autoCompactWindow": 200000,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d)).returncode, 0)
+        for rel in MOD.REL_DESTS.values():
+            self.assertFalse((d / rel).exists())
+        self.assertEqual(json.loads((d / "settings.json").read_text(encoding="utf-8")), {})
+
+    def test_single_line_settings_round_trip(self) -> None:
+        d = self.base / "single-line"
+        d.mkdir()
+        orig = '{"theme": "auto"}'
+        (d / "settings.json").write_text(orig, encoding="utf-8")
+
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+        installed = json.loads((d / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(installed["theme"], "auto")
+        self.assertEqual(installed["outputStyle"], "adhd")
+        self.assertEqual(installed["effortLevel"], "medium")
+        self.assertEqual(installed["autoCompactWindow"], 200000)
+
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual((d / "settings.json").read_text(encoding="utf-8"), orig)
+
+    def test_v1_force_upgrade_restores_user_preexisting_new_rule_on_uninstall(self) -> None:
+        d = self.base / "v1-new-rule"
+        (d / "output-styles").mkdir(parents=True)
+        (d / "rules").mkdir(parents=True)
+        (d / "output-styles" / "adhd.md").write_bytes((ROOT / "output-styles" / "adhd.md").read_bytes())
+        (d / "rules" / "ponytail-ultra.md").write_bytes((ROOT / "rules" / "ponytail-ultra.md").read_bytes())
+        user_tdd = d / "rules" / "tdd.md"
+        user_tdd.write_text("# My custom TDD rule\n", encoding="utf-8")
+        (d / "settings.json").write_text('{\n  "outputStyle": "adhd"\n}\n', encoding="utf-8")
+        (d / ".work-claude-defaults-state.json").write_text(
+            json.dumps({"hadOutputStyle": False, "previousOutputStyle": None, "installedStyleName": "adhd", "backups": {}}),
+            encoding="utf-8",
+        )
+
+        self.assertEqual(run_cli("--yes", "--force", "--claude-dir", str(d)).returncode, 0)
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d)).returncode, 0)
+        self.assertTrue(user_tdd.is_file())
+        self.assertEqual(user_tdd.read_text(encoding="utf-8"), "# My custom TDD rule\n")
+
+    def test_partial_uninstall_clears_settings_ownership_before_second_uninstall(self) -> None:
+        d = self.base / "partial-uninstall-settings"
+        d.mkdir()
+        (d / "settings.json").write_text('{\n  "effortLevel": "high"\n}\n', encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        tdd_path = d / "rules" / "tdd.md"
+        tdd_path.write_text("# local edit\n", encoding="utf-8")
+
+        r_un1 = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_un1.returncode, 0)
+        self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "high")
+        self.assertTrue((d / ".work-claude-defaults-state.json").is_file())
+
+        # User later chooses "medium" themselves; second uninstall must NOT revert it to "high".
+        (d / "settings.json").write_text('{\n  "effortLevel": "medium"\n}\n', encoding="utf-8")
+        r_un2 = run_cli("uninstall", "--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_un2.returncode, 0, r_un2.stderr)
+        self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "medium")
+        self.assertFalse((d / ".work-claude-defaults-state.json").exists())
+
+    def test_changing_managed_default_preserves_original_and_recovers_after_crash(self) -> None:
+        d = self.base / "default-change"
+        d.mkdir()
+        (d / "settings.json").write_text('{\n  "effortLevel": "high"\n}\n', encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        orig_defaults = dict(MOD.MANAGED_TOP_LEVEL_SETTINGS)
+        try:
+            MOD.MANAGED_TOP_LEVEL_SETTINGS["effortLevel"] = "low"
+            plan = MOD.build_install_plan(d, force=False)
+            MOD.apply_install(plan)
+            self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "low")
+
+            # Simulate crash where settings.json still had previousInstalled ("medium")
+            s = json.loads((d / "settings.json").read_text())
+            s["effortLevel"] = "medium"
+            (d / "settings.json").write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
+
+            un_plan = MOD.build_uninstall_plan(d, force=False)
+            MOD.apply_uninstall(un_plan)
+            self.assertEqual(json.loads((d / "settings.json").read_text())["effortLevel"], "high")
+        finally:
+            MOD.MANAGED_TOP_LEVEL_SETTINGS.clear()
+            MOD.MANAGED_TOP_LEVEL_SETTINGS.update(orig_defaults)
+
+    def test_uninstall_reverts_previously_tracked_setting_removed_from_managed_list(self) -> None:
+        d = self.base / "removed-setting"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        orig_defaults = dict(MOD.MANAGED_TOP_LEVEL_SETTINGS)
+        try:
+            MOD.MANAGED_TOP_LEVEL_SETTINGS.pop("autoCompactWindow")
+            un_plan = MOD.build_uninstall_plan(d, force=False)
+            MOD.apply_uninstall(un_plan)
+            self.assertEqual(json.loads((d / "settings.json").read_text()), {})
+        finally:
+            MOD.MANAGED_TOP_LEVEL_SETTINGS.clear()
+            MOD.MANAGED_TOP_LEVEL_SETTINGS.update(orig_defaults)
+
+    def test_corrupt_state_non_dict_setting_entry_gives_clean_error(self) -> None:
+        d = self.base / "corrupt-settings-state"
+        d.mkdir()
+        (d / ".work-claude-defaults-state.json").write_text(
+            json.dumps({"version": 2, "files": {}, "settings": {"outputStyle": "bad"}}),
+            encoding="utf-8",
+        )
+        r = run_cli("--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Corrupt state file", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_claude_md_preserves_custom_codegraph_on_upgrade_and_protects_on_uninstall(self) -> None:
+        d = self.base / "claude-md-codegraph"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d)).returncode, 0)
+
+        claude_md = d / "CLAUDE.md"
+        original_text = claude_md.read_text(encoding="utf-8")
+        custom_block = (
+            "<!-- codegraph:start -->\n"
+            "Always query CodeGraph MCP (`codegraph_search`) before grepping symbols.\n"
+            "<!-- codegraph:end -->"
+        )
+        old_block = MOD.extract_codegraph_block(original_text)
+        assert old_block is not None
+        claude_md.write_text(original_text.replace(old_block, custom_block, 1), encoding="utf-8")
+
+        # Reinstall is a no-op and preserves custom CodeGraph instructions
+        r_re = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_re.returncode, 0, r_re.stderr)
+        self.assertIn("Already up to date.", r_re.stdout)
+        self.assertIn("codegraph_search", claude_md.read_text(encoding="utf-8"))
+
+        # Status succeeds and reports customized CodeGraph section
+        r_st = run_cli("status", "--claude-dir", str(d), cwd=self.base)
+        self.assertEqual(r_st.returncode, 0, r_st.stdout + r_st.stderr)
+        self.assertIn("CodeGraph section customized", r_st.stdout)
+
+        # Simulate upstream template update outside markers: merge preserves custom CodeGraph block
+        old_template = original_text.replace("# Global Claude Code Instructions", "# Older Global Instructions")
+        claude_md.write_text(old_template.replace(old_block, custom_block, 1), encoding="utf-8")
+        state_path = d / ".work-claude-defaults-state.json"
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["files"]["claude-md"]["sha256"] = MOD.ownership_hash("claude-md", old_template.encode("utf-8"))
+        state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+        r_up = run_cli("--yes", "--claude-dir", str(d))
+        self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
+        updated_text = claude_md.read_text(encoding="utf-8")
+        self.assertIn("# Global Claude Code Instructions", updated_text)
+        self.assertIn("codegraph_search", updated_text)
+
+        # Uninstall without --force protects custom CodeGraph instructions
+        r_un = run_cli("uninstall", "--yes", "--claude-dir", str(d))
+        self.assertNotEqual(r_un.returncode, 0)
+        self.assertTrue(claude_md.is_file())
+        self.assertIn("codegraph_search", claude_md.read_text(encoding="utf-8"))
+
+        # Uninstall with --force backs up and removes
+        r_un_f = run_cli("uninstall", "--yes", "--force", "--claude-dir", str(d))
+        self.assertEqual(r_un_f.returncode, 0, r_un_f.stderr)
+        self.assertFalse(claude_md.exists())
+        self.assertTrue(any((d / "backups").glob("CLAUDE.md.*.bak")))
+
+    def test_uninstall_without_state_with_force_and_preexisting_medium_preserved(self) -> None:
+        # Pre-existing effortLevel: "medium" (no adoption) restored on uninstall
+        d_pre = self.base / "pre-medium"
+        d_pre.mkdir()
+        (d_pre / "settings.json").write_text('{\n  "effortLevel": "medium"\n}\n', encoding="utf-8")
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d_pre)).returncode, 0)
+        self.assertEqual(run_cli("uninstall", "--yes", "--claude-dir", str(d_pre)).returncode, 0)
+        self.assertEqual(json.loads((d_pre / "settings.json").read_text()), {"effortLevel": "medium"})
+
+        # Uninstall --force with no state cleans managed files and settings
+        d_no_state = self.base / "no-state-force"
+        self.assertEqual(run_cli("--yes", "--claude-dir", str(d_no_state)).returncode, 0)
+        (d_no_state / ".work-claude-defaults-state.json").unlink()
+        r = run_cli("uninstall", "--yes", "--force", "--claude-dir", str(d_no_state))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((d_no_state / "settings.json").read_text()), {})
+        self.assertFalse((d_no_state / "CLAUDE.md").exists())
 
 
 if __name__ == "__main__":
